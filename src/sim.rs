@@ -54,6 +54,7 @@ pub enum ModelType {
         attributes: Map<Box<str>, Attribute>,
     },
     #[serde(rename = "point_neuron")]
+    #[serde(alias = "point_process")] // NOTE _is_ this the same?
     Point {
         model_template: String,
         #[serde(flatten)]
@@ -366,6 +367,21 @@ struct EdgePopulation {
     groups: Vec<EdgeGroup>,
 }
 
+fn read_string_attr(attr: &hdf5::Attribute) -> Result<String> {
+    let dtype = attr.dtype()?.to_descriptor()?;
+    match dtype {
+        hdf5::types::TypeDescriptor::VarLenUnicode =>      
+            Ok(attr.read_scalar::<hdf5::types::VarLenUnicode>()?
+                .as_str()
+                .to_string()),
+        hdf5::types::TypeDescriptor::VarLenAscii =>      
+            Ok(attr.read_scalar::<hdf5::types::VarLenAscii>()?
+                .as_str()
+                .to_string()),
+        _ => anyhow::bail!(format!("Extracting attribute; not a string, but {}", dtype.to_string()))
+    }
+}
+
 impl EdgePopulation {
     fn new(population: &hdf5::Group) -> Result<Self> {
         let name = population.name().rsplit_once('/').unwrap().1.to_string();
@@ -391,13 +407,9 @@ impl EdgePopulation {
             .attr("node_population")
             .with_context(|| {
                 format!("Extracting source population from population {name}; not found")
-            })?
-            .read_scalar::<hdf5::types::VarLenUnicode>()
-            .with_context(|| {
-                format!("Extracting source population from population {name}; not a string")
-            })?
-            .as_str()
-            .to_string();
+            })?;
+        let source_pop = read_string_attr(&source_pop)?;
+        eprintln!("{source_pop:?}");
         let targets = population
             .dataset("target_node_id")
             .with_context(|| format!("Extracting target indices from population {name}"))?;
@@ -407,13 +419,8 @@ impl EdgePopulation {
             .attr("node_population")
             .with_context(|| {
                 format!("Extracting target population from population {name}; not found")
-            })?
-            .read_scalar::<hdf5::types::VarLenUnicode>()
-            .with_context(|| {
-                format!("Extracting target population from population {name}; not a string")
-            })?
-            .as_str()
-            .to_string();
+            })?;
+        let target_pop = read_string_attr(&target_pop)?;
         if size != target_ids.len() {
             anyhow::bail!("Population {name} has mismatched #type_ids ./. #target_ids")
         }

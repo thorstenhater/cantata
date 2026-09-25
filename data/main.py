@@ -50,10 +50,10 @@ have_gpu = args.use_gpu
 have_plots = args.plot
 
 # version meta data
-cur_version = [0, 11, 0]
-nxt_version = [0, 12, 0]
+cur_version = [0, 12, 0]
+nxt_version = [0, 13, 0]
 cur_version_str = f"{cur_version[0]}.{cur_version[1]}.{cur_version[2]}"
-nxt_version_str = "nxt_version[0]}.{nxt_version[1]}.{nxt_version[2]}"
+nxt_version_str = f"{nxt_version[0]}.{nxt_version[1]}.{nxt_version[2]}"
 
 here = Path(__file__).parent
 
@@ -98,7 +98,7 @@ else:
     print(f"Couldn't parse version {A.__version__}")
     exit(-42)
 
-
+    
 def load_morphology(path):
     sfx = path.suffix
     if sfx == ".swc":
@@ -271,7 +271,7 @@ class recipe(A.recipe):
             )
         max_extent = read_float(data, "max_cv_length")
         if max_extent:
-            self.cv_policy = A.cv_policy_max_extent(max_extent)
+            self.cv_policy = A.cv_policy_max_extent_um(max_extent)
         else:
             self.cv_policy = A.cv_policy_single()
         # clean-up...
@@ -281,7 +281,6 @@ class recipe(A.recipe):
         self.chunks = {}
         self.mrfs = {}
         self.accs = {}
-
 
     def num_cells(self):
         return self.N
@@ -371,12 +370,11 @@ class recipe(A.recipe):
             for loc, delay, duration, amplitude, tag in chunk.gid_to_icp[gid]:
                 dec.place(
                     loc,
-                    A.iclamp(
+                    A.i_clamp(
                         tstart=delay * U.ms,
                         duration=duration * U.ms,
                         current=amplitude * U.nA,
-                    ),
-                    f"ic-{tag}",
+                    )
                 )
 
         # NOTE in theory we could have more and in other places...
@@ -391,7 +389,7 @@ class recipe(A.recipe):
             if reg not in regs:
                 regs[reg] = dict()
             if isinstance(item, A.density):
-                if item.mech.values.get("gbar") == 0:
+                if any(k == 'gbar' and v == 0.0 for k, v in item.mech.values):
                     continue
                 name = item.mech.name
                 mech = self.cable_props.catalogue[name]
@@ -449,7 +447,7 @@ class recipe(A.recipe):
         cell.V_th = data["U_th"] * U.mV
         cell.t_ref = data["t_ref"] * U.ms
         return cell
-
+    
     def make_vrt_cell(self, gid):
         data = self._get_chunk(gid).gid_to_vrt[gid]
         return A.spike_source_cell(
@@ -457,14 +455,20 @@ class recipe(A.recipe):
         )
 
     def load_cable_data(self, gid):
-        mid, cid = self.gid_to_bio[gid]
-        if gid not in self.cable_data:
-            timing.tic("build/simulation/io")
-            mrf = load_morphology(here / "mrf" / self.mid_to_mrf[mid])
-            dec = A.load_component(here / "acc" / self.cid_to_acc[cid]).component
-            self.cable_data[gid] = (mrf, dec)
-            timing.toc("build/simulation/io")
-        mrf, dec = self.cable_data[gid]
+        chunk = self._get_chunk(gid)
+        mid, cid = chunk.gid_to_bio[gid]
+        if gid not in self.accs:
+            timing.tic("build/simulation/io/dec")
+            dec = A.load_component(here / "acc" / chunk.cid_to_acc[cid]).component
+            self.accs[gid] = dec
+            timing.toc("build/simulation/io/dec")
+        if gid not in self.mrfs:
+            timing.tic("build/simulation/io/mrf")
+            mrf = load_morphology(here / "mrf" / chunk.mid_to_mrf[mid])
+            self.mrfs[gid] = mrf
+            timing.toc("build/simulation/io/mrf")            
+        mrf = self.mrfs[gid]
+        dec = self.accs[gid]
         return mrf, A.decor(dec)  # NOTE copy that decor!!
 
     def cell_description(self, gid):
