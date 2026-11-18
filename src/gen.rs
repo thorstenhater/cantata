@@ -14,7 +14,7 @@ type ConnectionData = (u32, u32, u32, f32, f32);
 /// (location, variable, tag)
 type ProbeData = (Option<String>, String, usize);
 /// (x, y, z, mech, params, tag)
-type SynapseData = (f64, f64, f64, String, Map<Box<str>, f64>, u32);
+type SynapseData = (f32, f32, f32, String, Map<Box<str>, f64>, u32);
 /// (location, delay, duration, current, tag)
 type IClampData = (String, f64, f64, f64, u32);
 
