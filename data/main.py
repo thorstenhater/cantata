@@ -82,7 +82,6 @@ class ChunkRegistry:
         self._pins = {}                    # key -> refcount of explicit pins
         self.builds = 0                    # observed by the stampede test
 
-    # -- read path ---------------------------------------------------------
     def get(self, idx):
         e = self._e.get(idx)               # one dict lookup; this object IS the answer
         if e is None:
@@ -90,11 +89,6 @@ class ChunkRegistry:
         if not e.done.is_set():
             e.done.wait()                  # somebody else is building it
         if e.exc is not None:
-            # Deliberate, and worth knowing before this replaces the current cache:
-            # a failed key stays failed, so every later caller re-raises the same
-            # error until eviction drops the entry -- unlike lru_cache, which
-            # retries. One decode error is then reported instead of paid T times,
-            # but a transient error is not retried within the entry's lifetime.
             raise e.exc                    # owner and waiter take this same route
         self._touch(idx)
         return e.value
@@ -103,7 +97,6 @@ class ChunkRegistry:
         """The recipe's shape: the registry knows keys, not gid arithmetic."""
         return self.get(gid // chunk_size)
 
-    # -- election and build ------------------------------------------------
     def _claim(self, idx):
         with self._lock:                   # microseconds: elect, never build here
             e = self._e.get(idx)
@@ -124,7 +117,6 @@ class ChunkRegistry:
         self._retire()
         return e
 
-    # -- bookkeeping -------------------------------------------------------
     def _touch(self, idx):
         with self._lock:
             self._order.move_to_end(idx)
