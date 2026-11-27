@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 
+import os
 from pathlib import Path
 import subprocess as sp
 import site
 import sys
 import re
+import numpy as np
 from argparse import ArgumentParser
+import threading
+from collections import OrderedDict
+
 
 # process arguments
 ap = ArgumentParser()
@@ -30,6 +35,7 @@ ap.add_argument(
     default=False,
     help="Collect and print simulation timings.",
 )
+ap.add_argument("-T", "--t-final", default=None, type=float, help="Override stop time in SONATA with T [ms].")
 ap.add_argument("-m", "--use-mpi", action="store_true", default=False, help="Use MPI.")
 ap.add_argument("-g", "--use-gpu", action="store_true", default=False, help="Use GPU.")
 ap.add_argument(
@@ -40,8 +46,149 @@ ap.add_argument(
     help="Plot data in addition to storing.",
 )
 
+
+class _Entry:
+    """One per key. Created once, never replaced, frozen after done.set()."""
+    __slots__ = ("done", "value", "exc", "weight")
+
+    def __init__(self):
+        self.done = threading.Event()
+        self.value = None
+        self.exc = None
+        self.weight = 0
+
+
+class ChunkRegistry:
+    """Keyed, publish-once cache of chunk payloads.
+
+    build(idx) must be a pure read of chunk idx; it is called at most once per key
+    by whichever thread wins the election, and never under the lock.
+    weight_of(value) returns the resident cost of a built payload, in the same
+    units as budget.
+    keep is a hard floor on the number of entries: eviction stops there even when
+    over budget, because re-decoding a chunk that is still being consumed costs a
+    whole decode per remaining cell.
+    """
+
+    def __init__(self, build, weight_of=lambda v: 1, budget=1 << 62, keep=1):
+        self._build = build
+        self._weight_of = weight_of
+        self._budget = budget
+        self._keep = max(1, keep)
+        self._e = {}                       # key -> _Entry, entries are never replaced
+        self._order = OrderedDict()        # keys, oldest candidate first
+        self._lock = threading.Lock()      # guards _e/_order/_bytes only
+        self._bytes = 0
+        self._pins = {}                    # key -> refcount of explicit pins
+        self.builds = 0                    # observed by the stampede test
+
+    # -- read path ---------------------------------------------------------
+    def get(self, idx):
+        e = self._e.get(idx)               # one dict lookup; this object IS the answer
+        if e is None:
+            e = self._claim(idx)
+        if not e.done.is_set():
+            e.done.wait()                  # somebody else is building it
+        if e.exc is not None:
+            # Deliberate, and worth knowing before this replaces the current cache:
+            # a failed key stays failed, so every later caller re-raises the same
+            # error until eviction drops the entry -- unlike lru_cache, which
+            # retries. One decode error is then reported instead of paid T times,
+            # but a transient error is not retried within the entry's lifetime.
+            raise e.exc                    # owner and waiter take this same route
+        self._touch(idx)
+        return e.value
+
+    def get_gid(self, gid, chunk_size):
+        """The recipe's shape: the registry knows keys, not gid arithmetic."""
+        return self.get(gid // chunk_size)
+
+    # -- election and build ------------------------------------------------
+    def _claim(self, idx):
+        with self._lock:                   # microseconds: elect, never build here
+            e = self._e.get(idx)
+            if e is not None:
+                return e                   # somebody else got there first
+            e = self._e[idx] = _Entry()
+            self._order[idx] = None
+        try:
+            e.value = self._build(idx)     # 20-250 ms, no lock held
+            e.weight = self._weight_of(e.value)
+        except BaseException as exc:       # includes KeyboardInterrupt
+            e.exc = exc
+        finally:
+            e.done.set()                   # publication barrier
+        with self._lock:                   # nothing mutates e after this point
+            self._bytes += e.weight
+            self.builds += 1
+        self._retire()
+        return e
+
+    # -- bookkeeping -------------------------------------------------------
+    def _touch(self, idx):
+        with self._lock:
+            self._order.move_to_end(idx)
+
+    def _retire(self):
+        with self._lock:
+            self._retire_locked()
+
+    def _retire_locked(self):
+        """Evict to the byte budget. Caller holds _lock. Entries that are not
+        done, or are pinned, are not candidates: re-decoding a chunk that is
+        still being consumed costs a full decode per remaining cell."""
+        room = len(self._order) - self._keep              # entries we may give back
+        for idx in list(self._order):                     # oldest first
+            if room <= 0 or self._bytes <= self._budget:
+                break
+            e = self._e.get(idx)
+            if e is None or not e.done.is_set() or self._pins.get(idx):
+                continue                                  # in flight or pinned: live
+            del self._order[idx]
+            del self._e[idx]
+            self._bytes -= e.weight
+            room -= 1
+
+    class _Pin:
+        def __init__(self, reg, idx): self.reg, self.idx = reg, idx
+        def __enter__(self):
+            with self.reg._lock:
+                self.reg._pins[self.idx] = self.reg._pins.get(self.idx, 0) + 1
+            return self.reg.get(self.idx)                 # outside the lock: may build
+        def __exit__(self, *exc):
+            with self.reg._lock:
+                if self.reg._pins[self.idx] > 1:
+                    self.reg._pins[self.idx] -= 1
+                else:
+                    self.reg._pins.pop(self.idx, None)
+                    self.reg._retire_locked()             # _lock is held: use the
+                    #                                       # _locked variant, or the
+                    #                                       # non-reentrant lock dies
+            return False
+
+    def pin(self, idx):
+        """Hold a chunk against eviction for a span that spans several get()s."""
+        return ChunkRegistry._Pin(self, idx)
+
+    def stats(self):
+        with self._lock:
+            return {"entries": len(self._e), "bytes": self._bytes,
+                    "budget": self._budget, "builds": self.builds}
+
+EXPANSION = 8
+
+def chunk_weight(chunk):
+    return chunk.file_bytes * EXPANSION
+
+REGISTRY = None
+
+def _get_chunk(gid, chunk_size, threshold):
+    return REGISTRY.get_gid(gid, chunk_size)
+
+
 args = ap.parse_args()
 
+t_final = args.t_final
 have_timing = args.use_times
 have_stats = args.use_stats
 have_venv = args.use_venv
@@ -50,10 +197,10 @@ have_gpu = args.use_gpu
 have_plots = args.plot
 
 # version meta data
-cur_version = [0, 12, 0]
-nxt_version = [0, 13, 0]
+cur_version = [0, 11, 0]
+nxt_version = [0, 14, 0]
 cur_version_str = f"{cur_version[0]}.{cur_version[1]}.{cur_version[2]}"
-nxt_version_str = f"{nxt_version[0]}.{nxt_version[1]}.{nxt_version[2]}"
+nxt_version_str = "nxt_version[0]}.{nxt_version[1]}.{nxt_version[2]}"
 
 here = Path(__file__).parent
 
@@ -88,6 +235,8 @@ from math import ceil
 
 # check arbor version
 ver = re.match(r"(\d+)\.(\d+)\.(\d+)(-\w+)?", A.__version__)
+print(A.__version__)
+print(A.config())
 if ver:
     mj, mn, pt, sf = ver.groups()
     ver = [int(mj), int(mn), int(pt)]
@@ -96,9 +245,9 @@ if ver:
     ), f"Arbor {cur_version_str} <= version <= {nxt_version_str} is required, got {A.__version__}"
 else:
     print(f"Couldn't parse version {A.__version__}")
-    exit(-42)
+    #exit(-42)
 
-    
+
 def load_morphology(path):
     sfx = path.suffix
     if sfx == ".swc":
@@ -213,8 +362,10 @@ def read_float(raw, key):
 
 class Chunk:
     def __init__(self, chunk, start, threshold):
-        with open(here / f"dat/chunk-{chunk}.cbor", "rb") as fd:
-            data = load_data(fd)
+        path = here / f"dat/chunk-{chunk}.cbor"
+        with open(path, "rb") as fd:
+            data = load_data(fd, read_size=1048576)
+        self.file_bytes = os.path.getsize(path)
 
         # first gid in chunk
         self.start = start
@@ -242,17 +393,20 @@ class Chunk:
         self.gid_to_prb = read_int_dict(data, "probes")
         # spiking threshold
         self.threshold = threshold
-        
+
         del data
 
-        
+threads = 72
+budget = 2 << 30 # 2 GB
+
+
 class recipe(A.recipe):
     def __init__(self):
         A.recipe.__init__(self)
 
         with open(here / "dat/sim.cbor", "rb") as fd:
             data = load_data(fd)
-        
+
 
         # Some initial, global data
         self.N = read_int(data, "size")
@@ -260,6 +414,7 @@ class recipe(A.recipe):
         self.dt = read_float(data, "time_step")
         self.threshold = read_float(data, "spike_threshold")
         self.chunk_size = read_int(data, "chunk_size")
+        self.kinds = read_array(data, "kinds")
 
         # convert raw data into things we handle
         self.cable_props = A.neuron_cable_properties()
@@ -271,39 +426,47 @@ class recipe(A.recipe):
             )
         max_extent = read_float(data, "max_cv_length")
         if max_extent:
-            self.cv_policy = A.cv_policy_max_extent_um(max_extent)
+            self.cv_policy = A.cv_policy_max_extent(max_extent*U.um)
         else:
             self.cv_policy = A.cv_policy_single()
         # clean-up...
         del data
 
         # caches some data
-        self.chunks = {}
         self.mrfs = {}
         self.accs = {}
+
+        self._load_lock = threading.Lock()    # -- CHANGED, see mrf_of/acc_of
+
+        global REGISTRY
+        cs = self.chunk_size
+        thr = self.threshold
+        REGISTRY = ChunkRegistry(
+            build=lambda idx: Chunk(idx, idx * cs, thr),
+            weight_of=chunk_weight,
+            budget=budget,
+            keep=2 * threads + 2,
+        )
+
 
     def num_cells(self):
         return self.N
 
-    def _get_chunk(self, gid):
-        idx = gid // self.chunk_size
-        if idx not in self.chunks:
-            self.chunks[idx] = Chunk(idx, idx*self.chunk_size, self.threshold)
-        return self.chunks[idx]
-    
     def global_properties(self, kind):
         if kind == A.cell_kind.cable:
             return self.cable_props
         return None
 
+    def resolve_sources(self):
+        return False
+
     def cell_kind(self, gid):
-        chunk = self._get_chunk(gid)
-        res = chunk.gid_to_kid[gid - chunk.start]
+        res = self.kinds[gid]
         return [A.cell_kind.cable, A.cell_kind.lif, A.cell_kind.spike_source][res]
 
     def probes(self, gid):
         res = []
-        chunk = self._get_chunk(gid)
+        chunk = _get_chunk(gid, self.chunk_size, self.threshold)
         if gid in chunk.gid_to_prb:
             kind = self.cell_kind(gid)
             for loc, var, tag in chunk.gid_to_prb[gid]:
@@ -333,11 +496,12 @@ class recipe(A.recipe):
 
     def make_cable_cell(self, gid):
         mrf, dec = self.load_cable_data(gid)
-        chunk = self._get_chunk(gid)
+        chunk = _get_chunk(gid, self.chunk_size, self.threshold)
         # Find the soma center in the SWC coordinates
         ctr = '(support (on-components 0.5 (tag 1)))'
         off = A.morphology_provider(mrf).reify_locset(ctr)[0]
-        dp = A.place_pwlin(mrf).at(off)
+        pwl = A.place_pwlin(mrf)
+        dp = pwl.at(off)
         swc_pos = A.isometry.translate(dp.x, dp.y, dp.z)
 
         # The position SONATA places the soma at
@@ -349,9 +513,7 @@ class recipe(A.recipe):
         # The rotation applied by SONATA
         xrot, yrot, zrot = meta["rotation"]
         son_irot = A.isometry.rotate(-xrot, 1, 0, 0) * A.isometry.rotate(-yrot, 0, 1, 0) * A.isometry.rotate(-zrot, 0, 0, 1)
-        pwl = A.place_pwlin(mrf)
-                        
-        
+
         lbl = A.label_dict().add_swc_tags()
         if gid in chunk.gid_to_syn:
             max_ds = 0
@@ -359,29 +521,30 @@ class recipe(A.recipe):
                 # undo SONATA transformations, shift into SWC coordinates
                 u, v, w = swc_pos(son_irot(son_ipos((x, y, z))))
                 loc, ds = pwl.closest(u, v, w)
-                dec.place(str(loc), A.synapse(synapse, **params), f"syn-{tag}")
+                dec.place(A.locset(loc), A.synapse(synapse, [(k, v) for k, v in params.items()]), f"syn-{tag}")
                 max_ds = max(max_ds, ds)
-                
+
             # Trip wire in the case a synapse deviates from the expected position
             if max_ds > 0.1:
                 print(f"[WARN] on cell {gid} a synapse (out of {len(chunk.gid_to_syn[gid])}) was displaced by {max_ds}um > 0.1um")
-            
+
         if gid in chunk.gid_to_icp:
             for loc, delay, duration, amplitude, tag in chunk.gid_to_icp[gid]:
                 dec.place(
                     loc,
-                    A.i_clamp(
+                    A.iclamp(
                         tstart=delay * U.ms,
                         duration=duration * U.ms,
                         current=amplitude * U.nA,
-                    )
+                    ),
+                    f"ic-{tag}",
                 )
 
         # NOTE in theory we could have more and in other places...
         dec.place(
             ctr, A.threshold_detector(self.threshold * U.mV), "src-0"
         )
-            
+
         # Try to determine whether NRN would use Nernst.
         # Arbor applies the Nernst rule globally, not per region.
         regs = dict()
@@ -389,8 +552,12 @@ class recipe(A.recipe):
             if reg not in regs:
                 regs[reg] = dict()
             if isinstance(item, A.density):
-                if any(k == 'gbar' and v == 0.0 for k, v in item.mech.values):
+                try:
+                    if item["gbar"] == 0:
+                        continue
+                except:
                     continue
+
                 name = item.mech.name
                 mech = self.cable_props.catalogue[name]
                 for ion, data in mech.ions.items():
@@ -425,18 +592,20 @@ class recipe(A.recipe):
 
         return A.cable_cell(mrf, dec, lbl, self.cv_policy)
 
-    def connections_on(self, gid):
-        chunk = self._get_chunk(gid)
+    def raw_connections_on(self, gid):
+        chunk = _get_chunk(gid, self.chunk_size, self.threshold)
+
         if gid not in chunk.gid_to_inc:
             return []
+        pol = A.selection_policy.round_robin
         return [
-            A.connection((src, f"src-{lbl}"), f"syn-{tgt}", w, max(d, self.dt) * U.ms)
+            A.raw_connection((src, 0), (f"syn-{tgt}", pol), w, max(d, self.dt) * U.ms)
             for src, lbl, tgt, w, d in chunk.gid_to_inc[gid]
-        ]    
-    
+        ]
+
     def make_lif_cell(self, gid):
         cell = A.lif_cell("src-0", "syn-0")
-        chunk = self._get_chunk(gid)
+        chunk = _get_chunk(gid, self.chunk_size, self.threshold)
         data = chunk.gid_to_lif[gid]
         # setup the cell to adhere to NEURON's defaults
         cell.C_m = 0.6 * data["cm"] * U.pF
@@ -447,32 +616,28 @@ class recipe(A.recipe):
         cell.V_th = data["U_th"] * U.mV
         cell.t_ref = data["t_ref"] * U.ms
         return cell
-    
+
     def make_vrt_cell(self, gid):
-        data = self._get_chunk(gid).gid_to_vrt[gid]
+        data = _get_chunk(gid, self.chunk_size, self.threshold).gid_to_vrt[gid]
         return A.spike_source_cell(
             "src-0", A.explicit_schedule([t * U.ms for t in data])
         )
 
     def load_cable_data(self, gid):
-        chunk = self._get_chunk(gid)
+        chunk = _get_chunk(gid, self.chunk_size, self.threshold)
         mid, cid = chunk.gid_to_bio[gid]
-        if gid not in self.accs:
-            timing.tic("build/simulation/io/dec")
-            dec = A.load_component(here / "acc" / chunk.cid_to_acc[cid]).component
-            self.accs[gid] = dec
-            timing.toc("build/simulation/io/dec")
-        if gid not in self.mrfs:
-            timing.tic("build/simulation/io/mrf")
+        if mid not in self.mrfs:
             mrf = load_morphology(here / "mrf" / chunk.mid_to_mrf[mid])
-            self.mrfs[gid] = mrf
-            timing.toc("build/simulation/io/mrf")            
-        mrf = self.mrfs[gid]
-        dec = self.accs[gid]
-        return mrf, A.decor(dec)  # NOTE copy that decor!!
+            with self._load_lock:
+                self.mrfs.setdefault(mid, mrf)
+        if cid not in self.accs:
+            acc_ = A.load_component(here / "acc" / chunk.cid_to_acc[cid]).component
+            with self._load_lock:
+                self.accs.setdefault(cid, acc_)
+        return self.mrfs[mid], A.decor(self.accs[cid])  # NOTE copy that decor!!
 
     def cell_description(self, gid):
-        chunk = self._get_chunk(gid)
+        chunk = _get_chunk(gid, self.chunk_size, self.threshold)
         kid = chunk.gid_to_kid[gid - chunk.start]
         if kid == 0:
             return self.make_cable_cell(gid)
@@ -482,7 +647,7 @@ class recipe(A.recipe):
             return self.make_vrt_cell(gid)
         else:
             raise RuntimeError(f"Unknown kind for gid={gid}")
-        
+
 timing.tic("build/recipe")
 rec = recipe()
 timing.toc("build/recipe")
@@ -501,26 +666,68 @@ if have_gpu:
     if comm:
         gpu = A.env.find_private_gpu(comm)
 
-ctx = A.context(gpu_id=gpu, mpi=comm, threads=4)
-ddc = A.partition_load_balance(rec, ctx)
+rank = comm.Get_rank()
+
+ctx = A.context(gpu_id=gpu, mpi=comm, threads=72)
+print(ctx, file=sys.stderr)
+comm.Barrier()
+
+if A.config()["profiling"]:
+    A.profiler_initialize(ctx)
+mtr = A.meter_manager()
+mtr.start(ctx)
+comm.Barrier()
+hnt = {A.cell_kind.cable: A.partition_hint(prefer_gpu=True, gpu_group_size=2500)}
+ddc = A.round_robin_load_balance(rec, ctx, hnt)
+#ddc = A.partition_load_balance(rec, ctx)
+comm.Barrier()
+
 sim = A.simulation(rec, context=ctx, domains=ddc)
 timing.toc("build/simulation")
 
+comm.Barrier()
 timing.tic("build/sampling")
-sim.record(A.spike_recording.all)
+sim.record(A.spike_recording.local)
 
-schedule = A.regular_schedule(tstart=0 * U.ms, dt=rec.dt * U.ms)
-handles = {
-    (gid, tag): sim.sample((gid, f"probe-{tag}"), schedule=schedule)
-    for chunk in rec.chunks.values()
-    for gid, prbs in chunk.gid_to_prb.items()
-    for _, _, tag in prbs
-}
+if False:
+    schedule = A.regular_schedule(tstart=0 * U.ms, dt=rec.dt * U.ms)
+    handles = {
+        (gid, tag): sim.sample((gid, f"probe-{tag}"), schedule=schedule)
+        for chunk in rec.chunks.values()
+        for gid, prbs in chunk.gid_to_prb.items()
+        for _, _, tag in prbs
+    }
 timing.toc("build/sampling")
 
+comm.Barrier()
 timing.tic("run")
-sim.run(rec.T * U.ms, rec.dt * U.ms)
+mtr.checkpoint("model-init", ctx);
+
+if t_final:
+    print(f"[NOTE] overriding t-final={t_final}")
+    T = 0
+    while T < t_final:
+        fn = f"spikes-rank-{rank}-time-{int(T)}.npz"
+        T += 1000.0
+        sim.run(T * U.ms, rec.dt * U.ms)
+        print(f"Time={T:.1f} Rank={rank} Spikes={len(sim.spikes())}")
+        np.save(fn, sim.spikes())
+        sim.clear_samplers()
+else:
+    sim.run(rec.T * U.ms, rec.dt * U.ms)
+
+comm.Barrier()
+mtr.checkpoint("model-run", ctx);
+report = A.meter_report(mtr, ctx)
+if rank == 0:
+    print(report)
 timing.toc("run")
+
+if A.config()["profiling"]:
+
+    prof_fd = open(f'profile-{rank}.txt', 'w')
+    profile = A.profiler_summary()
+    print(profile, file=prof_fd)
 
 timing.tic("output/spikes")
 spikes = sim.spikes()

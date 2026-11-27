@@ -4,6 +4,7 @@ use crate::{
     fit::Attribute,
     raw,
     sup::{Components, find_component},
+    r#gen::{KIND_CABLE, KIND_LIF, KIND_SOURCE}
 };
 use anyhow::{anyhow, bail};
 use hdf5_metno as hdf5;
@@ -1181,6 +1182,47 @@ impl Simulation {
             }
         }
         Ok(incoming_edges)
+    }
+
+    pub fn node_type(&self, gid: usize) -> Result<u32> {
+        let (node_pop_idx, _node_id) = self
+            .gid_to_node_population
+            .get(gid)
+            .ok_or_else(|| anyhow!("Unknown gid {gid}, must be in [0, {})", self.size))?;
+        let node_pop_id = self.node_populations.get(*node_pop_idx).expect("");
+        let node_list = &self.node_lists[node_pop_id.list_index];
+        let node_population = &node_list.populations[node_pop_id.pop_index];
+        let node_index = gid - node_pop_id.start;
+        let node_index_error = || {
+            anyhow!(
+                "Index {} overruns size {} of population {}",
+                node_index,
+                node_pop_id.size,
+                node_population.name
+            )
+        };
+        let node_type_id = *node_population
+            .type_ids
+            .get(node_index)
+            .ok_or_else(node_index_error)?;
+        let node_type = node_list
+            .types
+            .iter()
+            .find(|ty| ty.type_id == node_type_id)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Couldn't find node type {node_type_id} in population {}",
+                    node_population.name
+                )
+            })?
+            .clone();
+        let ty = match node_type.model_type {
+            ModelType::Biophysical { .. } => KIND_CABLE,
+            ModelType::Single { .. } => todo!(),
+            ModelType::Point { .. } => KIND_LIF,
+            ModelType::Virtual { .. } => KIND_SOURCE,
+        };
+        Ok(ty)
     }
 
     pub fn reify_node(&self, gid: usize) -> Result<Node> {

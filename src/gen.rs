@@ -74,6 +74,8 @@ pub struct Bundle {
     pub spike_threshold: f64,
     /// cable cell global settings
     pub cable_cell_globals: Option<CableGlobalProperties>,
+    /// cell kinds
+    pub kinds: Vec<u32>,
 }
 
 impl Bundle {
@@ -90,6 +92,10 @@ impl Bundle {
                 None
             };
 
+        let kinds = (0..sim.size)
+            .map(|gid| sim.node_type(gid))
+            .collect::<Result<Vec<_>>>()?;
+
         Ok(Self {
             time: sim.tfinal,
             time_step: sim.dt,
@@ -98,6 +104,7 @@ impl Bundle {
             chunk_size,
             cable_cell_globals,
             spike_threshold: sim.spike_threshold,
+            kinds,
         })
     }
 }
@@ -111,8 +118,6 @@ pub struct SimChunk {
     pub morphology: Vec<String>,
     /// morphology index to name
     pub decoration: Vec<String>,
-    /// cell kinds, 0 = cable, 1 = lif, 2 = spike source, ...
-    pub cell_kind: Vec<u32>,
     /// synapse data, cross-linked with incoming connections.
     /// Location, Synapse, Parameters, Tag
     /// May only be set iff kind==cable
@@ -136,9 +141,9 @@ pub struct SimChunk {
     pub count_by_kind: [u32; 3],
 }
 
-const KIND_CABLE: u32 = 0;
-const KIND_LIF: u32 = 1;
-const KIND_SOURCE: u32 = 2;
+pub const KIND_CABLE: u32 = 0;
+pub const KIND_LIF: u32 = 1;
+pub const KIND_SOURCE: u32 = 2;
 
 const SYNAPSES: &[(&str, &str)] = &[("exp2syn", "Exp2Syn")];
 
@@ -162,7 +167,6 @@ impl SimChunk {
         let mut cell_bio_ids = Map::new();
         let mut morphology = Vec::new();
         let mut decoration = Vec::new();
-        let mut cell_kind = Vec::new();
         let mut incoming_connections = Map::new();
         let mut synapses = Map::new();
         let mut current_clamps = Map::new();
@@ -221,7 +225,6 @@ impl SimChunk {
                     model_template,
                     attributes,
                 } => {
-                    cell_kind.push(KIND_CABLE);
                     count_by_kind[KIND_CABLE as usize] += 1;
                     match model_template.as_ref() {
                         "ctdb:Biophys1.hoc" => {
@@ -288,11 +291,9 @@ impl SimChunk {
                             data.append(&mut ts.clone());
                         }
                     }
-                    cell_kind.push(KIND_SOURCE);
                     count_by_kind[KIND_SOURCE as usize] += 1;
                 }
                 ModelType::Point { model_template, .. } => {
-                    cell_kind.push(KIND_LIF);
                     count_by_kind[KIND_LIF as usize] += 1;
                     match model_template.as_ref() {
                         "nrn:IntFire1" => {
@@ -395,7 +396,6 @@ impl SimChunk {
             synapses,
             probes,
             incoming_connections,
-            cell_kind,
             count_by_kind,
             current_clamps,
             gid_to_lif,
