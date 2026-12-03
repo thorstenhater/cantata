@@ -1,13 +1,18 @@
+use anyhow::bail;
 use cantata::{
-    err::{Context, Result},
+    err::{Context, Result, anyhow},
     fit::Fit,
-    r#gen::{Bundle, SimChunk},
+    r#gen::{
+        self as r#gen, ADDRESSING, BUNDLE_FORMAT, Bundle, BundleHeader, DEFAULT_SET, SPIKE_DIR,
+        SimChunk,
+    },
     nml, raw,
-    sim::Simulation,
-    sup::find_component,
+    sim::{self, Simulation},
+    sup::{Components, find_component, resolve_manifest},
 };
 use clap::{self, Parser, Subcommand};
 use rayon::prelude::*;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use tracing::{Level, event, info_span, span};
 
@@ -23,11 +28,32 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Convert a SONATA simulation config into an Arbor bundle.
     Build {
         from: String,
         to: String,
         #[arg(short, long, default_value_t=DEFAULT_CHUNK_SIZE)]
         chunk_size: usize,
+        /// Do not ingest the config's spike inputs; the bundle gets no default
+        /// spike set. Add one later with `cantata spikes`.
+        #[arg(long)]
+        no_spikes: bool,
+    },
+    /// Export the spike inputs of a config into an existing bundle as a named
+    /// spike set. Reads no model data, so this is the cheap step of a sweep.
+    Spikes {
+        /// SONATA simulation config providing the spike inputs
+        from: String,
+        /// bundle directory created by `cantata build`
+        bundle: String,
+        /// name of the spike set to write
+        #[arg(short, long, default_value = DEFAULT_SET)]
+        set: String,
+        /// Use PATH as the input_file of spike input NAME, overriding the
+        /// config. Repeatable; lets a trial sweep swap spike files without
+        /// editing configs. Relative paths resolve against the config's dir.
+        #[arg(long = "input", value_name = "NAME=PATH")]
+        input: Vec<String>,
     },
     Run {
         from: String,
@@ -38,29 +64,101 @@ enum Cmd {
     },
 }
 
-fn build(from: &str, to: &str, chunk_size: usize) -> Result<()> {
+/// Write the spike inputs of a config into a bundle as one complete set.
+///
+/// Everything but the spike files comes from the bundle (`addressing`, `kinds`),
+/// so no model HDF5 is opened here — `build` and `cantata spikes` share this
+/// exact path.
+#[allow(clippy::too_many_arguments)]
+fn export_spikes(
+    inputs: &mut raw::Inputs,
+    components: &Components,
+    spike_dir: &Path,
+    addressing: &r#gen::Addressing,
+    kinds: &[u32],
+    size: usize,
+    chunk_size: usize,
+    set: &str,
+    overrides: &[String],
+) -> Result<()> {
+    apply_input_overrides(inputs, components, overrides)?;
+    let spikes = sim::read_sonata_spikes(components, inputs)
+        .with_context(|| format!("Reading spike inputs for set {set}"))?;
+    let gids = r#gen::spike_gids(addressing, kinds, &spikes)
+        .with_context(|| format!("Mapping spike set {set} onto the bundle's gids"))?;
+    let entry = r#gen::write_spike_set(
+        spike_dir,
+        set,
+        size,
+        chunk_size,
+        &gids,
+        &spikes.source_files,
+    )
+    .with_context(|| format!("Writing spike set {set}"))?;
+    let manifest = r#gen::write_manifest(spike_dir, entry)?;
+    let e = &manifest.sets[set];
+    event!(name: "Spikes", Level::INFO,
+           "set {set}: {} spikes for {} source cells in {} of {} chunk files ({} cells, chunk size {})",
+           e.total_spikes,
+           gids.len(),
+           e.chunks,
+           size.div_ceil(chunk_size),
+           size,
+           chunk_size);
+    Ok(())
+}
+
+/// Replace the `input_file` of named spike inputs, see `--input`.
+fn apply_input_overrides(
+    inputs: &mut raw::Inputs,
+    components: &Components,
+    overrides: &[String],
+) -> Result<()> {
+    for o in overrides {
+        let (name, path) = o
+            .split_once('=')
+            .ok_or_else(|| anyhow!("--input expects NAME=PATH, got {o:?}"))?;
+        let mut path = path.to_string();
+        // A relative path means what it means in a config: next to the config.
+        if let Some(base) = components.get("base_dir") {
+            resolve_manifest(&mut path, &Default::default(), Path::new(base))
+                .with_context(|| format!("Resolving override {name}={path}"))?;
+        }
+        match inputs.get_mut(name) {
+            Some(raw::Input::Spikes { input_file, .. }) => *input_file = vec![path],
+            Some(_) => {
+                bail!("Input {name:?} is not a spike input; --input replaces spike inputs only.")
+            }
+            None => bail!(
+                "No input named {name:?} in this config; inputs are {:?}",
+                inputs.keys().collect::<Vec<_>>()
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn build(from: &str, to: &str, chunk_size: usize, no_spikes: bool) -> Result<()> {
     span!(Level::INFO, "Building {from} -> {to}");
     let raw =
         raw::Simulation::from_file(from).with_context(|| format!("Parsing simulation {from}"))?;
     let sim = Simulation::new(&raw).with_context(|| format!("Extracting simulation {from}"))?;
 
     // Create all required directories
-    let mut to = std::path::PathBuf::from_str(to)
+    let out = PathBuf::from_str(to)
         .map_err(anyhow::Error::from)
         .with_context(|| format!("Resolving output dir {to}"))?;
-    std::fs::create_dir_all(&to).with_context(|| format!("Creating output dir {to:?}"))?;
+    let dat = out.join("dat");
+    std::fs::create_dir_all(&dat).with_context(|| format!("Creating output dir {dat:?}"))?;
 
-    to.push("dat");
-    {
-        let out = Bundle::new(&sim, chunk_size).with_context(|| "Generating Header data")?;
-        std::fs::create_dir_all(&to).with_context(|| format!("Creating output dir {to:?}"))?;
-        to.push(&format!("sim.cbor"));
-        let writer =
-            std::io::BufWriter::with_capacity(1 * 1024 * 1024, std::fs::File::create(&to)?);
-        ciborium::into_writer(&out, writer)?;
-        to.pop();
-    }
-    to.pop();
+    let kinds = sim.kinds()?;
+    let bundle = Bundle::new(
+        &sim,
+        chunk_size,
+        if no_spikes { "" } else { DEFAULT_SET },
+        kinds.clone(),
+    );
+    r#gen::write_cbor(&dat.join("sim.cbor"), &bundle).with_context(|| "Generating header data")?;
 
     let chunks = info_span!("Creating chunks");
     (0..(sim.size + chunk_size - 1) / chunk_size)
@@ -68,32 +166,27 @@ fn build(from: &str, to: &str, chunk_size: usize) -> Result<()> {
         .map(|idx| {
             let _guard = chunks.enter();
             event!(name: "Chunk", Level::INFO, "chunk={idx:6}");
-            let mut to = to.clone();
-            let lo = idx * chunk_size;
 
-            let mut out =
-                SimChunk::new(&sim, lo, chunk_size).with_context(|| "Generating Python code")?;
+            let mut chunk = SimChunk::new(&sim, idx * chunk_size, chunk_size)
+                .with_context(|| format!("Generating model chunk {idx}"))?;
 
-            to.push("mrf");
-            std::fs::create_dir_all(&to).with_context(|| format!("Creating output dir {to:?}"))?;
-
-            for mrf in &out.morphology {
-                let src = find_component(mrf, &raw.components)
-                    .with_context(|| format!("Searching morphology {mrf:?}"))?;
-                to.push(mrf);
-                std::fs::copy(&src, &to).with_context(|| format!("Copying {src:?} to {to:?}"))?;
-                to.pop();
+            let mrf = out.join("mrf");
+            std::fs::create_dir_all(&mrf)
+                .with_context(|| format!("Creating output dir {mrf:?}"))?;
+            for name in &chunk.morphology {
+                let src = find_component(name, &raw.components)
+                    .with_context(|| format!("Searching morphology {name:?}"))?;
+                std::fs::copy(&src, mrf.join(name))
+                    .with_context(|| format!("Copying {src:?} to {:?}", mrf.join(name)))?;
             }
-            to.pop();
 
-            to.push("acc");
-            std::fs::create_dir_all(&to).with_context(|| format!("Creating output dir {to:?}"))?;
-
-            for fit in out.decoration.iter_mut() {
-                to.push(fit as &str);
-                to.set_extension("acc");
+            let acc = out.join("acc");
+            std::fs::create_dir_all(&acc)
+                .with_context(|| format!("Creating output dir {acc:?}"))?;
+            for fit in chunk.decoration.iter_mut() {
                 let src = find_component(fit, &raw.components)
                     .with_context(|| format!("Searching raw fit {fit:?}"))?;
+                let tgt = acc.join(format!("{}.acc", fit.rsplit_once('.').expect(".json?").0));
                 match src.extension().and_then(|s| s.to_str()) {
                     Some("json") => {
                         let inp = Fit::from_file(&src)
@@ -102,46 +195,108 @@ fn build(from: &str, to: &str, chunk_size: usize) -> Result<()> {
                             .with_context(|| format!("Building decor for fit {src:?}"))?
                             .to_acc()
                             .with_context(|| format!("Converting fit {src:?} to acc"))?;
-                        std::fs::write(&to, inp).with_context(|| format!("Writing {to:?}"))?;
+                        std::fs::write(&tgt, inp).with_context(|| format!("Writing {tgt:?}"))?;
                     }
                     Some("nml") => {
                         let data = find_component(fit, &sim.components)
                             .with_context(|| format!("Searching raw fit {fit:?}"))?;
-                        std::fs::write(&to, nml::mk_acc(&data)?)
-                            .with_context(|| format!("Writing {to:?}"))?;
+                        std::fs::write(&tgt, nml::mk_acc(&data)?)
+                            .with_context(|| format!("Writing {tgt:?}"))?;
                     }
                     Some(e) => anyhow::bail!("Unknown fit type {e}"),
                     None => anyhow::bail!("Unspecified fit type."),
                 }
-                to.pop();
                 *fit = format!("{}.acc", fit.rsplit_once('.').expect(".json?").0);
             }
-            to.pop();
 
-            to.push("dat");
-            {
-                std::fs::create_dir_all(&to)
-                    .with_context(|| format!("Creating output dir {to:?}"))?;
-                to.push(&format!("chunk-{idx}.cbor"));
-                let writer =
-                    std::io::BufWriter::with_capacity(1 * 1024 * 1024, std::fs::File::create(&to)?);
-                ciborium::into_writer(&out, writer)?;
-                to.pop();
-            }
-            to.pop();
+            let path = dat.join(format!("chunk-{idx}.cbor"));
+            r#gen::write_cbor(&path, &chunk).with_context(|| format!("Writing {path:?}"))?;
 
-            to.push("out");
-            std::fs::create_dir_all(&to).with_context(|| format!("Creating output dir {to:?}"))?;
-            to.pop();
+            std::fs::create_dir_all(out.join("out"))
+                .with_context(|| format!("Creating output dir {:?}", out.join("out")))?;
             Ok(())
         })
         .collect::<Result<Vec<_>>>()?;
-    to.push("main.py");
-    std::fs::write(&to, include_str!("../data/main.py"))
-        .with_context(|| format!("Copying simulation file {to:?}"))?;
-    to.pop();
+
+    // The gid layout, so that `cantata spikes` can map (population, node_id) to
+    // gids without re-parsing any model HDF5.
+    let addressing = r#gen::Addressing::new(&sim)?;
+    addressing.save(&dat.join(ADDRESSING))?;
+
+    let spike_dir = dat.join(SPIKE_DIR);
+    if no_spikes {
+        // No default set: a run over this bundle has silent source cells until
+        // `cantata spikes` provides one.
+        r#gen::write_empty_manifest(&spike_dir)?;
+        event!(name: "Spikes", Level::INFO, "Skipping spike inputs (--no-spikes).");
+    } else {
+        let mut inputs = raw.inputs;
+        export_spikes(
+            &mut inputs,
+            &raw.components,
+            &spike_dir,
+            &addressing,
+            &kinds,
+            sim.size,
+            chunk_size,
+            DEFAULT_SET,
+            &[],
+        )?;
+    }
+
+    std::fs::write(out.join("main.py"), include_str!("../data/main.py"))
+        .with_context(|| format!("Copying simulation file {:?}", out.join("main.py")))?;
 
     Ok(())
+}
+
+fn spikes(from: &str, bundle: &str, set: &str, overrides: &[String]) -> Result<()> {
+    r#gen::check_set_name(set)?;
+    let raw =
+        raw::Simulation::from_file(from).with_context(|| format!("Parsing simulation {from}"))?;
+
+    // Everything we know about the bundle comes from its own metadata; the
+    // model itself is not looked at.
+    let dat = PathBuf::from_str(bundle)
+        .map_err(anyhow::Error::from)
+        .with_context(|| format!("Resolving bundle dir {bundle}"))?
+        .join("dat");
+    let sim_cbor = dat.join("sim.cbor");
+    let header: BundleHeader = r#gen::read_cbor(&sim_cbor)
+        .with_context(|| format!("Reading bundle {sim_cbor:?}; is {bundle} a bundle dir?"))?;
+    if header.format < BUNDLE_FORMAT {
+        bail!(
+            "{bundle} is bundle format {}, this cantata writes format {BUNDLE_FORMAT} and needs \
+             at least that for spike sets; rebuild it.",
+            header.format
+        );
+    }
+    if header.kinds.len() != header.size {
+        bail!(
+            "{sim_cbor:?} is inconsistent: {} kind entries for {} cells.",
+            header.kinds.len(),
+            header.size
+        );
+    }
+    let addressing = r#gen::Addressing::load(&dat.join(ADDRESSING)).with_context(|| {
+        format!(
+            "{bundle} carries no {ADDRESSING}; it was built by a cantata without spike-set \
+             support. Rebuild it."
+        )
+    })?;
+
+    let mut inputs = raw.inputs;
+    export_spikes(
+        &mut inputs,
+        &raw.components,
+        &dat.join(header.spike_chunk_dir.as_deref().unwrap_or(SPIKE_DIR)),
+        &addressing,
+        &header.kinds,
+        header.size,
+        header.chunk_size,
+        set,
+        overrides,
+    )
 }
 
 fn main() -> Result<()> {
@@ -156,7 +311,14 @@ fn main() -> Result<()> {
             from,
             to,
             chunk_size,
-        } => build(&from, &to, chunk_size),
+            no_spikes,
+        } => build(&from, &to, chunk_size, no_spikes),
+        Cmd::Spikes {
+            from,
+            bundle,
+            set,
+            input,
+        } => spikes(&from, &bundle, &set, &input),
         Cmd::Run {
             from,
             to,
@@ -169,7 +331,7 @@ fn main() -> Result<()> {
                 to.set_extension("sim");
                 to.file_name().and_then(|s| s.to_str()).unwrap().to_string()
             };
-            build(&from, &to, chunk_size)?;
+            build(&from, &to, chunk_size, false)?;
             let _ = std::process::Command::new("python3")
                 .current_dir(to)
                 .arg("main.py")

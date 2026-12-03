@@ -653,8 +653,6 @@ pub struct Simulation {
     pub cv_policy: CVPolicy,
     /// threshold for spike generation
     pub spike_threshold: f64,
-    /// virtual cell spikes
-    pub virtual_spikes: Map<String, Map<u32, Vec<f64>>>,
     /// cable cell global properties
     pub global_properties: Option<GlobalProperties>,
     /// components for delayed/lazy lookup
@@ -686,11 +684,43 @@ pub struct IClamp {
     pub location: String,
 }
 
-fn read_virtual_spikes(
+/// The SONATA spike data a simulation config asks for.
+#[derive(Debug)]
+pub struct SonataSpikes {
+    /// node_set/population name -> node_id -> spike times [ms], ascending
+    pub trains: Map<Box<str>, Map<u32, Vec<f64>>>,
+    /// the spike files this was read from, resolved, sorted, deduplicated
+    pub source_files: Vec<String>,
+}
+
+/// The spike trains of one SONATA spike-file group, as read from disk.
+#[derive(Debug)]
+struct TrainGroup {
+    /// node_id -> spike times [ms], ascending iff `sorted`
+    trains: Map<u32, Vec<f64>>,
+    /// number of files merged into this group
+    files: usize,
+    /// the single contributing file claimed `by_id` ordering, so the per-train
+    /// sort can be skipped
+    sorted: bool,
+}
+
+/// Read all `input_type: "spikes"` entries of a simulation config.
+///
+/// Keys are the `node_set` names of the inputs. SONATA per spec requires a
+/// spike group named after the *population*, and cantata additionally requires
+/// the node_set name to equal that population — so this conflates spike-file
+/// group name, node-set name and population name, as it always has. Multiple
+/// `input_file`s (and multiple inputs sharing a node set) are *unioned*.
+///
+/// The result is the invariant `SpikeChunk` needs: every train is sorted
+/// ascending by time, ties in append (= file) order.
+pub fn read_sonata_spikes(
     components: &Components,
     inputs: &raw::Inputs,
-) -> Result<Map<String, Map<u32, Vec<f64>>>> {
-    let mut res: Map<String, Map<u32, Vec<f64>>> = Map::new();
+) -> Result<SonataSpikes> {
+    let mut groups: Map<Box<str>, TrainGroup> = Map::new();
+    let mut source_files = Vec::new();
     for input in inputs.values() {
         if let raw::Input::Spikes {
             module,
@@ -701,31 +731,116 @@ fn read_virtual_spikes(
             if module != "sonata" {
                 bail!("Unknown module '{module}' for Input::Spikes");
             }
-            if let raw::NodeSet::Name(node_set_name) = node_set {
-                let data = res.entry(node_set_name.to_string()).or_default();
-                for ifn in input_file {
-                    let ifn = find_component(ifn, components)?;
-                    let spikes = hdf5::file::File::open(&ifn)?
-                        .group("spikes")?
-                        .group(node_set_name)?;
-                    let nodes = get_dataset::<u32>(&spikes, "node_ids")?;
-                    let times = get_dataset::<f64>(&spikes, "timestamps")?;
-                    if times.len() != nodes.len() {
-                        bail!(
-                            "Virtual spike data for {node_set_name} has different lengths on timestamps and node_ids"
+            let node_set_name: Box<str> = match node_set {
+                raw::NodeSet::Name(name) => name.as_str().into(),
+                other => bail!("NodeSet on spikes must be a named reference, is {other:?}"),
+            };
+            let group = groups.entry(node_set_name.clone()).or_insert_with(|| TrainGroup {
+                trains: Map::new(),
+                files: 0,
+                sorted: true,
+            });
+            for ifn in input_file {
+                let ifn = find_component(ifn, components)
+                    .with_context(|| format!("Searching spike file {ifn}"))?;
+                let file = hdf5::file::File::open(&ifn)
+                    .with_context(|| format!("Opening spike file {ifn:?}"))?;
+                let spikes = file.group("spikes").with_context(|| {
+                    format!("Spike file {:?} has no /spikes group", ifn)
+                })?;
+                let spikes = spikes.group(node_set_name.as_ref()).with_context(|| {
+                    format!(
+                        "Spike file {:?} has no group /spikes/{}; spike groups are named after the \
+                         node population, which must also be the node_set name of the input \
+                         (available: {:?})",
+                        ifn,
+                        node_set_name,
+                        spikes.groups().map(|g| names_of(&g)).unwrap_or_default()
+                    )
+                })?;
+                // SONATA: /spikes/<pop> may carry a `sorting` attribute. Only
+                // `by_id` implies ascending per-node timestamps.
+                let trusted = match spike_sorting(&spikes) {
+                    Some(s) if s == "by_id" => true,
+                    Some(s) if s == "none" || s == "by_time" => false,
+                    Some(s) => {
+                        tracing::warn!(
+                            "Spike file {:?} has unknown sorting <{s}>; treating as unsorted.",
+                            ifn
                         );
+                        false
                     }
-                    for (id, ts) in nodes.iter().zip(times.iter()) {
-                        data.entry(*id as u32).or_default().push(*ts);
-                    }
+                    None => false,
+                };
+                let nodes = get_dataset::<u64>(&spikes, "node_ids")
+                    .with_context(|| format!("Reading node_ids from {ifn:?}"))?;
+                let times = get_dataset::<f64>(&spikes, "timestamps")
+                    .with_context(|| format!("Reading timestamps from {ifn:?}"))?;
+                if times.len() != nodes.len() {
+                    bail!(
+                        "Virtual spike data for {node_set_name} in {ifn:?} has {} timestamps but \
+                         {} node_ids",
+                        times.len(),
+                        nodes.len()
+                    );
                 }
-            } else {
-                bail!("NodeSet on spikes must be a named reference, is {node_set:?}");
+                for (id, ts) in nodes.iter().zip(times.iter()) {
+                    // Spec says uint64; cantata's gid layout is u32.
+                    let Ok(id) = u32::try_from(*id) else {
+                        bail!(
+                            "Spike file {:?} has node_id {id} for {node_set_name}, which exceeds \
+                             the 32 bit node id range cantata supports",
+                            ifn
+                        )
+                    };
+                    group.trains.entry(id).or_default().push(*ts);
+                }
+                // Sorting claims are only usable for a node set fed by exactly
+                // one file: a union of two sorted files is not sorted.
+                group.files += 1;
+                group.sorted = group.files == 1 && trusted;
+                source_files.push(ifn.to_string_lossy().into_owned());
             }
         }
     }
-    Ok(res)
+
+    let mut res = Map::new();
+    for (set, group) in groups {
+        let TrainGroup {
+            mut trains,
+            sorted,
+            ..
+        } = group;
+        if !sorted {
+            // Same order-preserving sort as before: ascending, ties keep their
+            // append order (Rust's sort_by is stable).
+            trains.values_mut().for_each(|ts| {
+                ts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            });
+        }
+        res.insert(set, trains);
+    }
+    source_files.sort();
+    source_files.dedup();
+    Ok(SonataSpikes {
+        trains: res,
+        source_files,
+    })
 }
+
+/// List the names of the child groups of `g`.
+fn names_of(g: &[hdf5::Group]) -> Vec<String> {
+    g.iter()
+        .map(|g| g.name().rsplit_once('/').unwrap_or(("", "")).1.to_string())
+        .collect()
+}
+
+/// The optional `sorting` attribute of a /spikes/<pop> group, if it is a string.
+fn spike_sorting(group: &hdf5::Group) -> Option<String> {
+    let attr = group.attr("sorting").ok()?;
+    read_string_attr(&attr).ok()
+}
+
 
 impl Simulation {
     pub fn new(sim: &raw::Simulation) -> Result<Self> {
@@ -814,8 +929,6 @@ impl Simulation {
             CVPolicy::Default
         };
 
-        let virtual_spikes = read_virtual_spikes(&sim.components, &sim.inputs)?;
-
         let global_properties =
             if let raw::Conditions::Detailled { celsius, v_init } = sim.conditions {
                 Some(GlobalProperties { celsius, v_init })
@@ -837,7 +950,6 @@ impl Simulation {
             reports: Default::default(),
             iclamps: Default::default(),
             cv_policy,
-            virtual_spikes,
             global_properties,
             components: sim.components.clone(),
             size: start,
@@ -1223,6 +1335,11 @@ impl Simulation {
             ModelType::Virtual { .. } => KIND_SOURCE,
         };
         Ok(ty)
+    }
+
+    /// The cell kind of every gid, in gid order.
+    pub fn kinds(&self) -> Result<Vec<u32>> {
+        (0..self.size).map(|gid| self.node_type(gid)).collect()
     }
 
     pub fn reify_node(&self, gid: usize) -> Result<Node> {
