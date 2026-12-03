@@ -45,6 +45,24 @@ ap.add_argument(
     default=False,
     help="Plot data in addition to storing.",
 )
+ap.add_argument(
+    "-S",
+    "--spikes",
+    default=None,
+    help="Spike set to run with: a set below dat/spikes/. Defaults to the set recorded in sim.cbor.",
+)
+ap.add_argument(
+    "-Sd",
+    "--spike-dir",
+    default=None,
+    help="Spike chunk directory outside the bundle, laid out like dat/spikes/<set>/.",
+)
+ap.add_argument(
+    "--list-spikes",
+    action="store_true",
+    default=False,
+    help="List the spike sets of this bundle and exit.",
+)
 
 
 class _Entry:
@@ -172,7 +190,94 @@ EXPANSION = 8
 def chunk_weight(chunk):
     return chunk.file_bytes * EXPANSION
 
+
+# Cell kinds, must match cantata's KIND_CABLE / KIND_LIF / KIND_SOURCE.
+KIND_CABLE = 0
+KIND_LIF = 1
+KIND_SOURCE = 2
+
+# Bundle format that keeps spike data out of the model chunks.
+BUNDLE_FORMAT = 2
+
+
+class SpikeChunk(dict):
+    """gid -> spike times [ms] of one chunk interval.
+
+    Sparse: a gid that is not in here is a *silent* source cell, and so is a
+    chunk file that does not exist at all. Carries its file size for the
+    registry's byte budget.
+    """
+
+    def __init__(self, *args, **kwargs):
+        dict.__init__(self, *args, **kwargs)
+        self.file_bytes = 0
+
+
+def load_spike_chunk(dirpath, idx, kinds):
+    """Read <dirpath>/chunk-{idx}.cbor, dropping non-source gids."""
+    path = Path(dirpath) / f"chunk-{idx}.cbor"
+    if not path.exists():
+        return SpikeChunk()
+    with open(path, "rb") as fd:
+        data = load_data(fd, read_size=1048576)
+    sc = SpikeChunk(data["gid_to_vrt"])
+    sc.file_bytes = os.path.getsize(path)
+    # A set is exported against this bundle, so a gid that is not a source cell
+    # means set/bundle mixup or an edited file. Losing those spikes must not be
+    # silent.
+    bad = [gid for gid in sc if gid >= len(kinds) or kinds[gid] != KIND_SOURCE]
+    for gid in bad:
+        del sc[gid]
+    if bad:
+        print(
+            f"[WARN] spike chunk {idx}: dropped {len(bad)} gids (e.g. {bad[:5]}) that are not source cells in this bundle"
+        )
+    return sc
+
+
+def spike_sets_of(dirpath):
+    """set name -> manifest entry of a spike directory ({} if it has none)."""
+    path = Path(dirpath) / "manifest.cbor"
+    if not path.exists():
+        return {}
+    with open(path, "rb") as fd:
+        return load_data(fd).get("sets", {}) or {}
+
+
+def resolve_spike_set(here, chunk_dir, default_set, want, alt_dir):
+    """(name, directory, manifest entry) of the set to run with.
+
+    (None, None, None) means "no spikes at all": every source cell is silent.
+    """
+    if alt_dir:
+        # A set outside the bundle; same layout, manifest optional.
+        d = Path(alt_dir)
+        if not d.is_dir():
+            raise SystemExit(f"[ERROR] --spike-dir {d} does not exist.")
+        return (want or str(d)), d, spike_sets_of(d).get(want) if want else None
+    root = here / "dat" / chunk_dir
+    name = want if want is not None else default_set
+    if not name:
+        print(
+            "[spikes] this bundle carries no default spike set (--no-spikes build?); "
+            "all source cells stay silent"
+        )
+        return None, None, None
+    d = root / name
+    if not d.is_dir():
+        known = sorted(spike_sets_of(root)) or sorted(
+            p.name for p in root.glob("*") if p.is_dir()
+        )
+        raise SystemExit(
+            f"[ERROR] no spike set '{name}' in {root}.\n"
+            f"        available: {', '.join(known) if known else '(none)'}\n"
+            f"        export one with: cantata spikes <simulation.json> {here} --set {name}"
+        )
+    return name, d, spike_sets_of(root).get(name)
+
+
 REGISTRY = None
+SPIKES = None
 
 def _get_chunk(gid, chunk_size, threshold):
     return REGISTRY.get_gid(gid, chunk_size)
@@ -187,6 +292,9 @@ have_venv = args.use_venv
 have_mpi = args.use_mpi
 have_gpu = args.use_gpu
 have_plots = args.plot
+want_spike_set = args.spikes
+want_spike_dir = args.spike_dir
+list_spikes = args.list_spikes
 
 # version meta data
 cur_version = [0, 11, 0]
@@ -365,14 +473,10 @@ class Chunk:
         self.gid_to_bio = read_int_dict(data, "cell_bio_ids")
         # gid -> lif cell data
         self.gid_to_lif = read_int_dict(data, "gid_to_lif")
-        # gid -> virtual cell data
-        self.gid_to_vrt = read_int_dict(data, "gid_to_vrt")
         # morphology id -> morphology resource file
         self.mid_to_mrf = read_array(data, "morphology")
         # cell id -> decor file
         self.cid_to_acc = read_array(data, "decoration")
-        # gid -> cell kind
-        self.gid_to_kid = read_array(data, "cell_kind")
         # gid -> cell metadata
         self.gid_to_meta = read_array(data, "metadata")
         # gid -> incoming connections
@@ -399,6 +503,12 @@ class recipe(A.recipe):
         with open(here / "dat/sim.cbor", "rb") as fd:
             data = load_data(fd)
 
+        fmt = data.get("format", 1)
+        if fmt != BUNDLE_FORMAT:
+            raise SystemExit(
+                f"[ERROR] dat/sim.cbor is bundle format {fmt}, this cantata writes format "
+                f"{BUNDLE_FORMAT}, which keeps spike data out of the model chunks. Rebuild the bundle."
+            )
 
         # Some initial, global data
         self.N = read_int(data, "size")
@@ -407,6 +517,30 @@ class recipe(A.recipe):
         self.threshold = read_float(data, "spike_threshold")
         self.chunk_size = read_int(data, "chunk_size")
         self.kinds = read_array(data, "kinds")
+
+        # Which spikes do we run with? A spike set replaces *all* virtual
+        # schedules of this bundle, so it is bound to its (size, chunk_size).
+        self.spike_set, spike_dir, entry = resolve_spike_set(
+            here,
+            data.get("spike_chunk_dir", "spikes"),
+            data.get("default_spike_set", ""),
+            want_spike_set,
+            want_spike_dir,
+        )
+        if entry is not None and (
+            entry["chunk_size"] != self.chunk_size or entry["size"] != self.N
+        ):
+            raise SystemExit(
+                f"[ERROR] spike set '{self.spike_set}' was exported against a bundle with "
+                f"{entry['size']} cells at chunk size {entry['chunk_size']}; this bundle has "
+                f"{self.N} cells at chunk size {self.chunk_size}. Re-export the set or run the "
+                "matching bundle."
+            )
+        self.spike_dir = spike_dir
+        self.spikes_total = 0  # spikes decoded from the set
+        self.spike_chunks = 0  # spike chunk files decoded
+        self.silent_sources = 0  # source cells with an empty schedule
+        self._spike_lock = threading.Lock()
 
         # convert raw data into things we handle
         self.cable_props = A.neuron_cable_properties()
@@ -430,7 +564,7 @@ class recipe(A.recipe):
 
         self._load_lock = threading.Lock()    # -- CHANGED, see mrf_of/acc_of
 
-        global REGISTRY
+        global REGISTRY, SPIKES
         cs = self.chunk_size
         thr = self.threshold
         REGISTRY = ChunkRegistry(
@@ -438,6 +572,30 @@ class recipe(A.recipe):
             weight_of=chunk_weight,
             budget=budget,
             keep=2 * threads + 2,
+        )
+
+        # Spike sets are read exactly like model chunks: one file per chunk
+        # interval, decoded once, shared between the building threads. keep=1:
+        # access is per-gid, so pinning a chunk buys nothing, and the budget is
+        # just the eviction safety valve for huge sets.
+        kinds = self.kinds
+
+        def build_spike_chunk(idx):
+            if spike_dir is None:
+                return SpikeChunk()
+            sc = load_spike_chunk(spike_dir, idx, kinds)
+            with self._spike_lock:
+                if sc.file_bytes:
+                    self.spike_chunks += 1
+                self.spikes_total += sum(len(t) for t in sc.values())
+            return sc
+
+        SPIKES = ChunkRegistry(
+            build=build_spike_chunk,
+            # a decoded python list of floats costs ~4x the raw f64 payload
+            weight_of=lambda sc: sc.file_bytes * 4,
+            budget=16 << 30,
+            keep=1,
         )
 
 
@@ -610,9 +768,12 @@ class recipe(A.recipe):
         return cell
 
     def make_vrt_cell(self, gid):
-        data = _get_chunk(gid, self.chunk_size, self.threshold).gid_to_vrt[gid]
+        times = SPIKES.get_gid(gid, self.chunk_size).get(gid, ())
+        if not times:
+            with self._spike_lock:
+                self.silent_sources += 1
         return A.spike_source_cell(
-            "src-0", A.explicit_schedule([t * U.ms for t in data])
+            "src-0", A.explicit_schedule([t * U.ms for t in times])
         )
 
     def load_cable_data(self, gid):
@@ -629,16 +790,32 @@ class recipe(A.recipe):
         return self.mrfs[mid], A.decor(self.accs[cid])  # NOTE copy that decor!!
 
     def cell_description(self, gid):
-        chunk = _get_chunk(gid, self.chunk_size, self.threshold)
-        kid = chunk.gid_to_kid[gid - chunk.start]
-        if kid == 0:
+        kid = self.kinds[gid]
+        if kid == KIND_CABLE:
             return self.make_cable_cell(gid)
-        elif kid == 1:
+        elif kid == KIND_LIF:
             return self.make_lif_cell(gid)
-        elif kid == 2:
+        elif kid == KIND_SOURCE:
             return self.make_vrt_cell(gid)
         else:
-            raise RuntimeError(f"Unknown kind for gid={gid}")
+            raise RuntimeError(f"Unknown kind {kid} for gid={gid}")
+
+if list_spikes:
+    with open(here / "dat/sim.cbor", "rb") as fd:
+        bundle = load_data(fd)
+    sets_root = here / "dat" / bundle.get("spike_chunk_dir", "spikes")
+    sets = spike_sets_of(sets_root)
+    print(f"spike sets in {sets_root} (bundle default: {bundle.get('default_spike_set') or 'none'}):")
+    for name, e in sorted(sets.items()):
+        print(
+            f"  {name:<16} {e['total_spikes']:>10} spikes in {e['chunks']:>5} chunks"
+            f"  ({e['size']} cells, chunk size {e['chunk_size']}, {e['built_at']})"
+        )
+        for f in e["source_files"]:
+            print(f"      {f}")
+    if not sets:
+        print("  (none; export one with `cantata spikes <simulation.json> . --set NAME`)")
+    sys.exit(0)
 
 timing.tic("build/recipe")
 rec = recipe()
@@ -652,46 +829,48 @@ if have_mpi:
 
     comm = MPI.COMM_WORLD
 
+
+def barrier():
+    """MPI barrier, or nothing when running without MPI."""
+    if comm:
+        comm.Barrier()
+
+
 gpu = None
 if have_gpu:
     gpu = 0
     if comm:
         gpu = A.env.find_private_gpu(comm)
 
-rank = comm.Get_rank()
+rank = comm.Get_rank() if comm else 0
 
 ctx = A.context(gpu_id=gpu, mpi=comm, threads=72)
 print(ctx, file=sys.stderr)
-comm.Barrier()
+barrier()
 
 if A.config()["profiling"]:
     A.profiler_initialize(ctx)
 mtr = A.meter_manager()
 mtr.start(ctx)
-comm.Barrier()
+barrier()
 hnt = {A.cell_kind.cable: A.partition_hint(prefer_gpu=True, gpu_group_size=2500)}
 ddc = A.round_robin_load_balance(rec, ctx, hnt)
 #ddc = A.partition_load_balance(rec, ctx)
-comm.Barrier()
+barrier()
 
 sim = A.simulation(rec, context=ctx, domains=ddc)
 timing.toc("build/simulation")
 
-comm.Barrier()
+barrier()
 timing.tic("build/sampling")
 sim.record(A.spike_recording.local)
-
-if False:
-    schedule = A.regular_schedule(tstart=0 * U.ms, dt=rec.dt * U.ms)
-    handles = {
-        (gid, tag): sim.sample((gid, f"probe-{tag}"), schedule=schedule)
-        for chunk in rec.chunks.values()
-        for gid, prbs in chunk.gid_to_prb.items()
-        for _, _, tag in prbs
-    }
+# Sampling is not wired up: bundle probes are read by the recipe, but nothing
+# turns them into samplers yet. `handles` stays empty, so the output loop below
+# is a no-op until that exists.
+handles = {}
 timing.toc("build/sampling")
 
-comm.Barrier()
+barrier()
 timing.tic("run")
 mtr.checkpoint("model-init", ctx);
 
@@ -708,12 +887,19 @@ if t_final:
 else:
     sim.run(rec.T * U.ms, rec.dt * U.ms)
 
-comm.Barrier()
+barrier()
 mtr.checkpoint("model-run", ctx);
 report = A.meter_report(mtr, ctx)
 if rank == 0:
     print(report)
 timing.toc("run")
+
+if rank == 0:
+    print(
+        f"[spikes] set={rec.spike_set}: {rec.spike_chunks} chunk files, "
+        f"{rec.kinds.count(KIND_SOURCE)} source gids, {rec.silent_sources} silent, "
+        f"{rec.spikes_total} spikes"
+    )
 
 if A.config()["profiling"]:
 
