@@ -418,6 +418,75 @@ def report_schedule(reports, ix, t_stop, sim_dt):
     return start, stop, max(dt, sim_dt)
 
 
+# ---------------------------------------------------------------- W2.5 output --
+# The runner's own output layout, deliberately. SONATA's `output` group --
+# output_dir, spikes_file, spikes_file_csv, spikes_sort_order, each report's
+# file_name -- is not honoured: a bundle's output is the same shape whatever the
+# config asked for and whatever machine built it. Spikes are a plain .npy (Arbor's
+# record array already names its own fields); samples are an .npz of named arrays,
+# because their column labels arrive beside the data and have no home in a single
+# array. Either way, reading a run back needs numpy alone -- no pandas, no HDF5.
+OUTPUT_DIR = "out"
+
+
+def ms_label(t):
+    """A time in ms as a file-name-safe, exponent-free token.
+
+    3000.0 -> "3000", 0.1 -> "0.1". Fixed-point first, because 1e+03 in a file
+    name is unreadable and a trailing .0 is noise.
+    """
+    s = f"{float(t):.6f}".rstrip("0").rstrip(".")
+    return s or "0"
+
+
+def spike_file_name(rank, t_start, t_end):
+    """`spikes-rank-<rank>-time-<start>-<end>.npy` for the open interval (start, end).
+
+    `sim.spikes()` holds the spikes of the most recent `run()`, so each file covers
+    exactly the interval that produced it and the names tile the run -- which is
+    what a chunked reader or a later merge step needs. Nothing is sorted and
+    nothing is merged: each rank writes its own file, so there is no
+    last-writer-wins and no ordering claim for a reader to be misled by.
+    """
+    return f"spikes-rank-{rank}-time-{ms_label(t_start)}-{ms_label(t_end)}.npy"
+
+
+def interval_suffix(t_start, t_end):
+    """`-time-<start>-<end>` for a file that covers only part of the run.
+
+    A sliced run must not name its sample file as though it held the whole record,
+    so a slice's samples carry the same interval their spike file does.
+    """
+    return f"-time-{ms_label(t_start)}-{ms_label(t_end)}"
+
+
+def _token(name):
+    """A probe variable as a usable file-name component."""
+    return "".join(c if c.isalnum() or c in "._-" else "_" for c in str(name))
+
+
+def probe_files(entries):
+    """(gid, report index, variable) -> sample file name, collisions resolved.
+
+    One archive per cell and probe variable, the variable taken from what the chunk
+    recorded rather than from a report name. Two reports of the same
+    variable on the same cell would land on the same name, so when a
+    (gid, variable) pair has more than one report behind it *all* of its files
+    carry the report index: one ambiguous name beside one suffixed name would be
+    worse than a pair that always says which report it came from.
+    """
+    ixs_by_pair = {}
+    for gid, ix, var in entries:
+        ixs_by_pair.setdefault((gid, _token(var)), set()).add(ix)
+    names = {}
+    for (gid, var), ixs in ixs_by_pair.items():
+        many = len(ixs) > 1
+        for ix in ixs:
+            tail = f"-report-{ix}" if many else ""
+            names[(gid, ix, var)] = f"report-gid-{gid}-probe-{var}{tail}.npz"
+    return names
+
+
 def check_spike_set_binding(name, entry, n_cells, chunk_size):
     """Refuse a spike set that was exported against a different bundle shape.
 
@@ -476,6 +545,13 @@ want_spike_set = args.spikes
 want_spike_dir = args.spike_dir
 list_spikes = args.list_spikes
 want_reports = args.reports
+
+# Where this run's files go. Created here because the runner owns the name; it is
+# the output directory of the *run*, not of the bundle, so running the same bundle
+# from two directories keeps two separate sets of results.
+out_dir = Path.cwd() / OUTPUT_DIR
+out_dir.mkdir(parents=True, exist_ok=True)
+print(f"[out] writing spikes and samples below {out_dir}")
 want_threads = args.threads
 budget = args.budget << 20
 spike_budget = args.spike_budget << 20
@@ -512,7 +588,6 @@ from collections import defaultdict
 from time import perf_counter as pc
 
 import arbor as A
-import pandas as pd
 from arbor import units as U
 
 # check arbor version
@@ -1009,25 +1084,109 @@ sim.record(A.spike_recording.local)
 # still moving, so --reports turns on both the wiring here and the writing below.
 handles = {}
 if want_reports:
-    for gid in range(rec.N):
+    # Only the cells this rank owns. The decomposition knows them; iterating
+    # range(rec.N) made every rank look at every gid, which under MPI is a probe
+    # metadata query per cell per rank for cells whose samples this rank can never
+    # collect.
+    local_gids = [gid for grp in ddc.groups for gid in grp.gids]
+    entries = []
+    for gid in local_gids:
         chunk = _get_chunk(gid, rec.chunk_size)
-        for _loc, _var, ix in chunk.gid_to_prb.get(gid, []):
-            addr = (gid, f"probe-{ix}")
-            # probes() skips variables it cannot build; metadata is empty for a
-            # probeset Arbor never registered, and sampling one yields nothing.
-            if not sim.probe_metadata(addr):
-                continue
-            start, stop, dt = rec.schedule_of(ix)
-            handles[addr] = (
-                sim.sample(addr, A.regular_schedule(start * U.ms, dt * U.ms, stop * U.ms)),
-                rec.name_of(ix),
-            )
-    print(f"[reports] sampling {len(handles)} probeset(s) from {len(rec.reports)} report(s)")
+        for _loc, var, ix in chunk.gid_to_prb.get(gid, []):
+            entries.append((gid, ix, _token(var)))
+    names = probe_files(entries)
+    sampled = set()
+    for gid, ix, var in sorted(names):
+        addr = (gid, f"probe-{ix}")
+        if addr in handles:
+            # A probe over several locations is one probeset with one set of
+            # samples: the chunk lists it once per location, sampling it once.
+            continue
+        # probes() skips variables it cannot build; metadata is empty for a
+        # probeset Arbor never registered, and sampling one yields nothing.
+        if not sim.probe_metadata(addr):
+            continue
+        start, stop, dt = rec.schedule_of(ix)
+        handles[addr] = (
+            sim.sample(addr, A.regular_schedule(start * U.ms, dt * U.ms, stop * U.ms)),
+            names[(gid, ix, var)],
+        )
+        sampled.add(ix)
+    label = ", ".join(sorted(rec.name_of(ix) for ix in sampled))
+    if rec.reports:
+        scope = f"for {len(sampled)} of {len(rec.reports)} report(s): {label}"
+    else:
+        # No reports table to name anything, so names and schedules are the fallback
+        # (position, simulation step). Say that: "1 of 0 report(s)" reads like
+        # arithmetic gone wrong, not like a bundle that predates the table.
+        scope = f"on the fallback schedule (no reports table in the bundle): {label}"
+    print(
+        f"[reports] sampling {len(handles)} probeset(s) over {len(local_gids)} "
+        f"local cell(s) {scope}"
+    )
 elif rec.reports:
     print(
         f"[NOTE] this bundle declares {len(rec.reports)} report(s); nothing is sampled "
         "without --reports."
     )
+
+
+def write_samples(sim, suffix=""):
+    """Save each live probeset to its file; `suffix` names the interval it covers.
+
+    Only a sliced run passes a suffix. Arbor's Python `clear_samplers()` is the only
+    way to release what a slice collected, and it drops spikes and samples
+    together, so a slice that keeps its samples has to write them before it frees
+    them -- which is also the only way a slice's file tells the truth about its own
+    interval. Clearing never came free: the recorders *are* the data.
+    """
+    for (gid, tag), (handle, fname) in handles.items():
+        parts = list(sim.samples(handle))
+        if not parts:
+            print(f"[WARN] no samples collected for {fname} (cell {gid}, {tag})")
+            continue
+        # Arbor returns one block per sampled location: column 0 is its time column,
+        # the rest the sampled values, with the location labels beside them. All three
+        # get an array of their own, because a bare .npy has nowhere for the labels to
+        # live and a trace whose columns are only identifiable by their order is a
+        # trace waiting to be misread.
+        blocks = [(data[:, 0], data[:, 1:]) for data, _meta in parts]
+        per_part = [
+            [str(m) for m in (meta if isinstance(meta, list) else [meta])] for _data, meta in parts
+        ]
+        labels = [m for part in per_part for m in part]
+        stem, ext = os.path.splitext(fname)
+        name = stem + suffix + ext
+        t0 = blocks[0][0]
+        if all(b[0].shape == t0.shape and np.array_equal(b[0], t0) for b in blocks[1:]):
+            np.savez(
+                out_dir / name,
+                t=t0,
+                values=np.hstack([b[1] for b in blocks]),
+                columns=np.array(labels, dtype="U"),
+            )
+            ncol = sum(b[1].shape[1] for b in blocks)
+            print(
+                f"[out] {t0.shape[0]} rows, {ncol} value columns -> {out_dir / name} "
+                "[t, values, columns]"
+            )
+        else:
+            # One probeset has one schedule, so the grids should agree. If Arbor ever
+            # hands back ragged parts, writing them apart beats silently mis-aligning
+            # one block against another's clock; each part keeps its own labels.
+            for n, ((t, vals), cols) in enumerate(zip(blocks, per_part, strict=True)):
+                np.savez(
+                    out_dir / f"{stem}-part{n}{ext}",
+                    t=t,
+                    values=vals,
+                    columns=np.array(cols, dtype="U"),
+                )
+            print(
+                f"[out] {name}: sample blocks disagree on the time grid, wrote "
+                f"{len(blocks)} files with a -part<n> suffix instead of one"
+            )
+
+
 timing.toc("build/sampling")
 
 barrier()
@@ -1036,13 +1195,22 @@ mtr.checkpoint("model-init", ctx)
 
 if t_final:
     print(f"[NOTE] overriding t-final={t_final}")
-    T = 0
+    T = 0.0
     while T < t_final:
-        fn = f"spikes-rank-{rank}-time-{int(T)}.npz"
-        T += 1000.0
+        start = T
+        # Clamped: stepping a flat 1000 ms past t_final ran the model longer than
+        # asked and named the file after the interval it never simulated.
+        T = min(T + 1000.0, t_final)
+        fn = spike_file_name(rank, start, T)
         sim.run(T * U.ms, rec.dt * U.ms)
-        print(f"Time={T:.1f} Rank={rank} Spikes={len(sim.spikes())}")
-        np.save(fn, sim.spikes())
+        spikes = sim.spikes()
+        np.save(out_dir / fn, spikes)
+        print(f"[spikes] rank={rank} ({ms_label(start)}, {ms_label(T)}) ms: {len(spikes)} -> {fn}")
+        # Written before the recorders are freed, and freed together: skipping the
+        # clear left every interval's file holding the whole run so far (measured:
+        # 6, 18, 26 for a run whose intervals hold 6, 12, 8), and clearing before
+        # the write left a valid sample file with zero rows in it.
+        write_samples(sim, interval_suffix(start, T))
         sim.clear_samplers()
 else:
     sim.run(rec.T * U.ms, rec.dt * U.ms)
@@ -1067,41 +1235,27 @@ if A.config()["profiling"]:
         print(profile, file=fd)
 
 timing.tic("output/spikes")
-spikes = sim.spikes()
-df = pd.DataFrame(
-    {
-        "time": spikes["time"],
-        "gid": spikes["source"]["gid"],
-        "lid": spikes["source"]["index"],
-    }
-)
-# df["kind"] = df["gid"].map(lambda i: rec.gid_to_kid[i])
-# df["population"] = df["gid"].map(lambda i: rec.gid_to_meta[i]["population"])
-# df["type"] = df["gid"].map(lambda i: rec.gid_to_meta[i]["type_id"])
-df.to_csv(here / "out" / "spikes.csv")
+if t_final:
+    if rank == 0:
+        print(
+            "[out] the interval files above are the record: a sliced run writes both "
+            "streams per interval, because releasing a slice's recorders drops spikes "
+            "and samples together"
+        )
+else:
+    # One file per rank, named for the interval that produced it, holding Arbor's
+    # spike record array as-is. Nothing is sorted and nothing merges across ranks:
+    # a per-rank name means no last-writer-wins, and no ordering claim that a
+    # reader could be misled by.
+    spikes = sim.spikes()
+    fn = spike_file_name(rank, 0.0, rec.T)
+    np.save(out_dir / fn, spikes)
+    print(f"[spikes] rank={rank} (0, {ms_label(rec.T)}) ms: {len(spikes)} -> {out_dir / fn}")
 timing.toc("output/spikes")
 
 timing.tic("output/samples")
-for (gid, tag), (handle, name) in handles.items():
-    dfs = []
-    for data, meta in sim.samples(handle):
-        if isinstance(meta, list):
-            columns = list(map(str, meta))
-        else:
-            columns = [str(meta)]
-        assert data.shape[1] == len(columns) + 1
-        dfs.append(pd.DataFrame(data=data[:, 1:], columns=columns, index=data[:, 0]))
-    if not dfs:
-        print(f"[WARN] No data collected for tag '{tag}' on cell {gid}")
-        continue
-    df = pd.concat(dfs, axis=1)
-    df.index.name = "t/ms"
-    # One file per (report, cell). SONATA's one-file-per-report layout, and the
-    # declared `file_name`/`output_dir`, are W2.5 -- still deferred.
-    rep_dir = here / "out" / name
-    rep_dir.mkdir(parents=True, exist_ok=True)
-    df.to_csv(rep_dir / f"gid_{gid}.csv")
-
+if not t_final:
+    write_samples(sim)
 timing.toc("output/samples")
 
 timing.report()
