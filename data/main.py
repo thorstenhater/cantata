@@ -61,12 +61,6 @@ ap.add_argument(
     "Off by default: sampling costs one recorder per probe, and the output layout is not final.",
 )
 ap.add_argument(
-    "--threads",
-    default=None,
-    type=int,
-    help="Threads per rank. Default: Arbor's own answer (ARBENV_NUM_THREADS, else the cores it detects).",
-)
-ap.add_argument(
     "--budget",
     default=2048,
     type=int,
@@ -545,8 +539,6 @@ want_reports = args.reports
 # from two directories keeps two separate sets of results.
 out_dir = Path.cwd() / OUTPUT_DIR
 out_dir.mkdir(parents=True, exist_ok=True)
-print(f"[out] writing spikes and samples below {out_dir}")
-want_threads = args.threads
 budget = args.budget << 20
 spike_budget = args.spike_budget << 20
 
@@ -576,7 +568,7 @@ if ver:
     )
 else:
     print(f"Couldn't parse version {A.__version__}")
-    exit(-42)
+    sys.exit(-42)
 
 
 def load_morphology(path):
@@ -666,10 +658,9 @@ else:
 # `cable_cell_globals` when it has no `conditions`. Reading those strictly made a
 # legal bundle die with a bare AssertionError. Where a null has no meaning the
 # reader stays strict, but says which key it gave up on.
-threads = want_threads or default_threads()
+threads =  default_threads()
 print(
-    f"[cfg] threads={threads}{' (override)' if want_threads else ' (arbenv default)'}, "
-    f"chunk budget={budget >> 20} MiB, spike budget={spike_budget >> 20} MiB",
+    f"[cfg] threads={threads} chunk budget={budget >> 20} MiB, spike budget={spike_budget >> 20} MiB",
     file=sys.stderr,
 )
 
@@ -1035,7 +1026,6 @@ if have_gpu:
 rank = comm.Get_rank() if comm else 0
 
 ctx = A.context(gpu_id=gpu, mpi=comm, threads=threads)
-print(ctx, file=sys.stderr)
 barrier()
 
 if A.config()["profiling"]:
@@ -1043,8 +1033,7 @@ if A.config()["profiling"]:
 mtr = A.meter_manager()
 mtr.start(ctx)
 barrier()
-hnt = {A.cell_kind.cable: A.partition_hint(prefer_gpu=True, gpu_group_size=2500)}
-ddc = A.round_robin_load_balance(rec, ctx, hnt)
+ddc = A.round_robin_load_balance(rec, ctx)
 # ddc = A.partition_load_balance(rec, ctx)
 barrier()
 
