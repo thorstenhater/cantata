@@ -2,8 +2,6 @@
 
 import os
 import re
-import site
-import subprocess as sp
 import sys
 import threading
 from argparse import ArgumentParser
@@ -527,6 +525,7 @@ def default_threads():
 args = ap.parse_args()
 
 t_final = args.t_final
+have_timing = args.use_times
 have_mpi = args.use_mpi
 have_gpu = args.use_gpu
 want_spike_set = args.spikes
@@ -658,7 +657,7 @@ else:
 # `cable_cell_globals` when it has no `conditions`. Reading those strictly made a
 # legal bundle die with a bare AssertionError. Where a null has no meaning the
 # reader stays strict, but says which key it gave up on.
-threads =  default_threads()
+threads = default_threads()
 print(
     f"[cfg] threads={threads} chunk budget={budget >> 20} MiB, spike budget={spike_budget >> 20} MiB",
     file=sys.stderr,
