@@ -1,0 +1,29 @@
+# Python policy for the generated runner and its tests. Rust is the product; this
+# file exists so `ruff check` means the same thing on every machine.
+#
+# Pinned because ruff's *resolved* rule set is not stable across machines: this
+# repository resolves 409 rules on the development box and far fewer on a fresh
+# checkout, so an unpinned gate would be green here and red in CI (or the other
+# way round). See ALPHA-DESIGN.md §6.2 for what each finding meant.
+
+line-length = 100
+# Formatter target, not a tested runtime floor: the runner is whatever interpreter
+# started it, and the version window is W2.6's to pin once arbor cuts a release.
+target-version = "py310"
+
+[lint]
+select = ["E4", "E7", "E9", "F", "W", "I", "C4", "UP", "RUF", "B"]
+# Line length is the formatter's job, not the linter's.
+ignore = ["E501"]
+
+[lint.per-file-ignores]
+# Best-effort paths that must fall back rather than crash: arbenv's
+# default_concurrency() and the two-flavour SWC loader. Narrowing them would break
+# the fallback on an Arbor that raises something else. E402 (imports not at top
+# of file) is the *shape* of this file: arbor, pandas and the clock are imported
+# below the pure-surface marker on purpose, because everything above it must be
+# exec'able without arbor — see W2.9 and tests/conftest.py.
+"data/main.py" = ["BLE001", "E402"]
+# Running the arbor-free prefix of the runner in a private namespace IS the seam
+# under test (W2.9); it cannot be avoided without packaging the runner.
+"tests/*" = ["S102", "BLE001"]
