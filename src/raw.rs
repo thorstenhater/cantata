@@ -141,10 +141,12 @@ pub struct Waveform {
 /// attribute values. An attribute value can be either a scalar (number, string,
 /// bool) or an array of scalars.
 ///
-///    "basic_nodeset": {
-///        "<Property_Key1>": "<Prop_Val_11>"
-///        "<Property_Key2>": ["<Prop_Val_21>", "<Prop_Val_22>", ...],
-///    },
+/// ```text
+/// "basic_nodeset": {
+///     "<Property_Key1>": "<Prop_Val_11>"
+///     "<Property_Key2>": ["<Prop_Val_21>", "<Prop_Val_22>", ...],
+/// },
+/// ```
 ///
 /// Each entry specifies a rule. For scalar attributes a node matches if the
 /// value of its attribute matches the value in the entry. For arrays, a node
@@ -156,8 +158,10 @@ pub struct Waveform {
 /// name may refer to another compound node set or a basic node set. The final
 /// node set is the union of all the node sets in the array.
 ///
-///    "compound_node_set>": [<Basic_Node_Set_1>, <Compound_Node_Set_M>, ...],
-///    ...
+/// ```text
+/// "compound_node_set": [<Basic_Node_Set_1>, <Compound_Node_Set_M>, ...],
+/// ...
+/// ```
 ///
 /// Two special attributes are allowed in the key-value pairs of basic node
 /// sets. The first one is "population", this attribute refers to the node
@@ -165,20 +169,22 @@ pub struct Waveform {
 /// implicitly defined in the Node Set namespace, and needn’t be declared
 /// explicitly.
 ///
-/// An Example of a Node Set File
+/// An Example of a Node Set File:
 ///
-///{
-///    "bio_layer45": {
-///        "model_type": "biophysical",
-///        "location": ["layer4", "layer5"]
-///    },
-///    "V1_point_prime": {
-///        "population": "biophysical",
-///        "model_type": "point",
-///        "node_id": [1, 2, 3, 5, 7, 9, ...]
-///    }
-///    "combined": ["bio_layer45", "V1_point_prime"]
-///}
+/// ```json
+/// {
+///     "bio_layer45": {
+///         "model_type": "biophysical",
+///         "location": ["layer4", "layer5"]
+///     },
+///     "V1_point_prime": {
+///         "population": "biophysical",
+///         "model_type": "point",
+///         "node_id": [1, 2, 3, 5, 7, 9, ...]
+///     },
+///     "combined": ["bio_layer45", "V1_point_prime"]
+/// }
+/// ```
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum NodeSet {
@@ -438,7 +444,7 @@ impl Simulation {
             .parent()
             .ok_or_else(|| anyhow!("Couldn't find parent of {path:?}."))?;
         let rd = std::io::BufReader::with_capacity(
-            1 * 1024 * 1024,
+            1024 * 1024,
             File::open(&path).with_context(|| format!("Opening {path:?}"))?,
         );
 
@@ -466,7 +472,7 @@ impl Simulation {
                 let mut path: String = base_dir.join(file).to_str().unwrap().into();
                 resolve_manifest(&mut path, &raw.manifest, base_dir)?;
                 let rd = std::io::BufReader::with_capacity(
-                    1 * 1024 * 1024,
+                    1024 * 1024,
                     File::open(&path).with_context(|| format!("Opening {path:?}"))?,
                 );
                 let mut net: NetworkFile = serde_json::de::from_reader(rd)
@@ -495,7 +501,7 @@ impl Simulation {
                 let mut path: String = base_dir.join(file).to_str().unwrap().into();
                 resolve_manifest(&mut path, &raw.manifest, base_dir)?;
                 let rd = std::io::BufReader::with_capacity(
-                    1 * 1024 * 1024,
+                    1024 * 1024,
                     File::open(&path).with_context(|| format!("Opening {path:?}"))?,
                 );
                 let nds: Map<String, NodeSet> = serde_json::de::from_reader(rd)

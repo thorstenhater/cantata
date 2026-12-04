@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::{
     Map,
     err::{Context, Result},
+    r#gen::ACC_VERSION,
 };
 
 use std::{fs::File, path::PathBuf};
@@ -125,12 +126,12 @@ pub struct Decor {
 impl Decor {
     pub fn to_acc(&self) -> Result<String> {
         let mut acc = String::new();
-        acc.push_str(
+        acc.push_str(&format!(
             "(arbor-component
   (meta-data
-    (version \"0.10-dev\"))
+    (version \"{ACC_VERSION}\"))
       (decor",
-        );
+        ));
         if let Some(v) = self.defaults.cm {
             acc.push_str(&format!(
                 "\n        (default
@@ -225,7 +226,7 @@ impl Decor {
 impl Fit {
     pub fn from_file(path: &PathBuf) -> Result<Self> {
         let rd = std::io::BufReader::with_capacity(
-            1 * 1024 * 1024,
+            1024 * 1024,
             File::open(path).with_context(|| format!("Opening {path:?}"))?,
         );
         let fit =

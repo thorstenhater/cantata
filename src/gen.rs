@@ -2,7 +2,10 @@ use crate::{
     Map,
     err::{Context, Result},
     fit::Attribute,
-    sim::{CVPolicy, GlobalProperties, IClamp, ModelType, Node, Probe, Simulation, SonataSpikes},
+    sim::{
+        CVPolicy, GlobalProperties, IClamp, ModelType, Node, Probe, ReportInfo, Simulation,
+        SonataSpikes,
+    },
 };
 use anyhow::{anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -14,6 +17,12 @@ pub const BUNDLE_FORMAT: u32 = 2;
 
 /// Format of manifest.cbor and addressing.cbor.
 pub const SIDE_FORMAT: u32 = 2;
+
+/// The cable-cell (`.acc`) format version we emit. Arbor's loader compares this
+/// string *exactly* against its own `acc_version()` (`arborio/cableio.cpp`), so
+/// it must track the targeted Arbor — as of Arbor 0.13.0-dev that is
+/// `"0.10-dev"`. Nothing about the emitted syntax below the header is implied.
+pub const ACC_VERSION: &str = "0.10-dev";
 
 /// dat/ relative directory holding the spike sets.
 pub const SPIKE_DIR: &str = "spikes";
@@ -103,6 +112,10 @@ pub struct Bundle {
     /// spike set a run uses unless told otherwise; empty if the bundle was
     /// built with --no-spikes
     pub default_spike_set: String,
+    /// the reports declared in the simulation config, in file order; a chunk's
+    /// probe tag `probe-N` indexes this list to find its sampling schedule.
+    /// Absent from format-2 bundles written before up-sampling was wired.
+    pub reports: Vec<ReportInfo>,
 }
 
 /// The bundle metadata a tool needs to *read* a bundle without deserializing
@@ -158,6 +171,7 @@ impl Bundle {
             kinds,
             spike_chunk_dir: SPIKE_DIR.to_string(),
             default_spike_set: default_spike_set.to_string(),
+            reports: sim.report_table.clone(),
         }
     }
 }
@@ -258,11 +272,9 @@ impl SimChunk {
                         .iter()
                         .map(|e| {
                             (
-                                e.src_gid as u32,
+                                e.src_gid,
                                 0, // in our SONATA model, there is _one_ source on each cell.
-                                0,
-                                e.weight,
-                                e.delay,
+                                0, e.weight, e.delay,
                             )
                         })
                         .collect::<Vec<_>>();
@@ -391,7 +403,7 @@ impl SimChunk {
                     *tag as u32,
                 ));
             }
-            current_clamps.insert(*gid as u32, stim);
+            current_clamps.insert(*gid, stim);
         }
 
         for (gid, sim_probes) in &sim.reports {
@@ -399,7 +411,9 @@ impl SimChunk {
                 continue;
             }
             let mut prbs = Vec::new();
-            for (ix, probe) in sim_probes.iter().enumerate() {
+            for (ix, probe) in sim_probes.iter() {
+                // tag index = index into Bundle::reports
+                let ix = *ix;
                 match probe {
                     Probe::CableVoltage(ls) => {
                         for l in ls {
@@ -426,7 +440,7 @@ impl SimChunk {
                     }
                 }
             }
-            probes.insert(*gid as u32, prbs);
+            probes.insert(*gid, prbs);
         }
 
         Ok(SimChunk {

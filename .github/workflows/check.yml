@@ -136,3 +136,33 @@ jobs:
           toolchain: ${{ matrix.msrv }}
       - name: cargo +${{ matrix.msrv }} check
         run: cargo check
+
+  # The generated runner is a single file that is `include_str!`d into the binary,
+  # so this job needs no cargo, no HDF5 and no arbor: tests/conftest.py execs the
+  # file's arbor-free prefix (W2.9). PY-n ids in the tests map to §5.8.
+  python:
+    runs-on: ubuntu-latest
+    name: python ${{ matrix.python }} / runner
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # ruff is pinned: a new release that adds a rule must not be able to turn
+      # this red by itself. Bumping the pin is a deliberate change, and ruff.toml
+      # pins the rule set for the same reason.
+      - name: Install tools
+        run: python -m pip install --quiet pytest numpy cbor2 ruff==0.17.6
+      - name: Syntax check the generated runner
+        run: python -m py_compile data/main.py
+      - name: ruff check
+        run: ruff check data/main.py tests/
+      - name: ruff format --check
+        run: ruff format --check data/main.py tests/
+      - name: Runner unit tests
+        run: python -m pytest tests -q

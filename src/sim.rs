@@ -2,9 +2,9 @@ use crate::{
     Map,
     err::{Context, Result},
     fit::Attribute,
+    r#gen::{KIND_CABLE, KIND_LIF, KIND_SOURCE},
     raw,
     sup::{Components, find_component},
-    r#gen::{KIND_CABLE, KIND_LIF, KIND_SOURCE}
 };
 use anyhow::{anyhow, bail};
 use hdf5_metno as hdf5;
@@ -76,7 +76,7 @@ pub enum ModelType {
 /// Columns are:
 /// - node_type_id: required; defines the node_type_id of this row.
 /// - population: required in either this, or the nodes.h5; defines the population.
-///               Multiple populations may define the same node_type_id,
+///   Multiple populations may define the same node_type_id.
 /// - model_type: required, and may be defined only in the node_types.csv
 /// - required columns may also appear in the instance H5; defined by the population
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -180,7 +180,7 @@ impl NodeList {
             .and_then(|p| p.canonicalize().map_err(anyhow::Error::from))
             .with_context(|| format!("Resolving node types {path}"))?;
         let rd = std::io::BufReader::with_capacity(
-            1 * 1024 * 1024,
+            1024 * 1024,
             File::open(&path).with_context(|| format!("Opening {path:?}"))?,
         );
         let mut tys = csv::ReaderBuilder::new()
@@ -371,15 +371,15 @@ struct EdgePopulation {
 fn read_string_attr(attr: &hdf5::Attribute) -> Result<String> {
     let dtype = attr.dtype()?.to_descriptor()?;
     match dtype {
-        hdf5::types::TypeDescriptor::VarLenUnicode =>      
-            Ok(attr.read_scalar::<hdf5::types::VarLenUnicode>()?
-                .as_str()
-                .to_string()),
-        hdf5::types::TypeDescriptor::VarLenAscii =>      
-            Ok(attr.read_scalar::<hdf5::types::VarLenAscii>()?
-                .as_str()
-                .to_string()),
-        _ => anyhow::bail!(format!("Extracting attribute; not a string, but {}", dtype.to_string()))
+        hdf5::types::TypeDescriptor::VarLenUnicode => Ok(attr
+            .read_scalar::<hdf5::types::VarLenUnicode>()?
+            .as_str()
+            .to_string()),
+        hdf5::types::TypeDescriptor::VarLenAscii => Ok(attr
+            .read_scalar::<hdf5::types::VarLenAscii>()?
+            .as_str()
+            .to_string()),
+        _ => anyhow::bail!("Extracting attribute; not a string, but {dtype}"),
     }
 }
 
@@ -404,11 +404,9 @@ impl EdgePopulation {
         if size != source_ids.len() {
             anyhow::bail!("Population {name} has mismatched #type_ids ./. #source_ids")
         }
-        let source_pop = sources
-            .attr("node_population")
-            .with_context(|| {
-                format!("Extracting source population from population {name}; not found")
-            })?;
+        let source_pop = sources.attr("node_population").with_context(|| {
+            format!("Extracting source population from population {name}; not found")
+        })?;
         let source_pop = read_string_attr(&source_pop)?;
         eprintln!("{source_pop:?}");
         let targets = population
@@ -416,11 +414,9 @@ impl EdgePopulation {
             .with_context(|| format!("Extracting target indices from population {name}"))?;
 
         let target_ids = targets.read_1d::<u32>()?.to_vec();
-        let target_pop = targets
-            .attr("node_population")
-            .with_context(|| {
-                format!("Extracting target population from population {name}; not found")
-            })?;
+        let target_pop = targets.attr("node_population").with_context(|| {
+            format!("Extracting target population from population {name}; not found")
+        })?;
         let target_pop = read_string_attr(&target_pop)?;
         if size != target_ids.len() {
             anyhow::bail!("Population {name} has mismatched #type_ids ./. #target_ids")
@@ -441,31 +437,31 @@ impl EdgePopulation {
             }
             let x = group.dataset("afferent_section_xcoords").ok().map(|ds| {
                 ds.read_1d::<f32>()
-                    .expect(&format!("Extracting group position from id {group_id}"))
+                    .unwrap_or_else(|_| panic!("Extracting group position from id {group_id}"))
                     .to_vec()
             });
 
             let y = group.dataset("afferent_section_ycoords").ok().map(|ds| {
                 ds.read_1d::<f32>()
-                    .expect(&format!("Extracting group position from id {group_id}"))
+                    .unwrap_or_else(|_| panic!("Extracting group position from id {group_id}"))
                     .to_vec()
             });
 
             let z = group.dataset("afferent_section_zcoords").ok().map(|ds| {
                 ds.read_1d::<f32>()
-                    .expect(&format!("Extracting group position from id {group_id}"))
+                    .unwrap_or_else(|_| panic!("Extracting group position from id {group_id}"))
                     .to_vec()
             });
 
             let weight = group.dataset("syn_weight").ok().map(|ds| {
                 ds.read_1d::<f32>()
-                    .expect(&format!("Extracting group position from id {group_id}"))
+                    .unwrap_or_else(|_| panic!("Extracting group position from id {group_id}"))
                     .to_vec()
             });
 
             let delay = group.dataset("delay").ok().map(|ds| {
                 ds.read_1d::<f32>()
-                    .expect(&format!("Extracting group position from id {group_id}"))
+                    .unwrap_or_else(|_| panic!("Extracting group position from id {group_id}"))
                     .to_vec()
             });
 
@@ -517,7 +513,7 @@ impl EdgeList {
             .and_then(|p| p.canonicalize().map_err(anyhow::Error::from))
             .with_context(|| format!("Resolving edge types {path}"))?;
         let rd = std::io::BufReader::with_capacity(
-            1 * 1024 * 1024,
+            1024 * 1024,
             File::open(&path).with_context(|| format!("Opening {path:?}"))?,
         );
         let types = csv::ReaderBuilder::new()
@@ -645,8 +641,10 @@ pub struct Simulation {
     pub node_population_ids: Map<Box<str>, usize>,
     /// Number of total cells
     pub size: usize,
-    /// reportable variables per population id
-    pub reports: Map<u32, Vec<Probe>>,
+    /// reportable variables per population id, each tagged with its report index
+    pub reports: Map<u32, Vec<(usize, Probe)>>,
+    /// the reports themselves, indexed by the tag index above
+    pub report_table: Vec<ReportInfo>,
     /// current clamps
     pub iclamps: Map<u32, Vec<IClamp>>,
     /// CV discretization
@@ -663,6 +661,26 @@ pub struct Simulation {
 pub enum CVPolicy {
     Default,
     MaxExtent(f64),
+}
+
+/// What a runner needs to *sample* a report: when, how often, and where the
+/// data goes. Resolved here, at build time, so the runner need not re-interpret
+/// the SONATA report spec; unset fields take Arbor's defaults (from 0, to tstop,
+/// at the simulation step).
+#[derive(Debug, Clone, Serialize)]
+pub struct ReportInfo {
+    /// the report's key in `reports`
+    pub name: String,
+    /// first sample [ms]
+    pub start: f64,
+    /// last sample [ms]
+    pub stop: f64,
+    /// sampling interval [ms]
+    pub dt: f64,
+    /// as declared; writing it out is W2.5
+    pub file_name: Option<String>,
+    pub variable_name: String,
+    pub module: String,
 }
 
 #[derive(Debug, Clone)]
@@ -715,10 +733,7 @@ struct TrainGroup {
 ///
 /// The result is the invariant `SpikeChunk` needs: every train is sorted
 /// ascending by time, ties in append (= file) order.
-pub fn read_sonata_spikes(
-    components: &Components,
-    inputs: &raw::Inputs,
-) -> Result<SonataSpikes> {
+pub fn read_sonata_spikes(components: &Components, inputs: &raw::Inputs) -> Result<SonataSpikes> {
     let mut groups: Map<Box<str>, TrainGroup> = Map::new();
     let mut source_files = Vec::new();
     for input in inputs.values() {
@@ -735,19 +750,21 @@ pub fn read_sonata_spikes(
                 raw::NodeSet::Name(name) => name.as_str().into(),
                 other => bail!("NodeSet on spikes must be a named reference, is {other:?}"),
             };
-            let group = groups.entry(node_set_name.clone()).or_insert_with(|| TrainGroup {
-                trains: Map::new(),
-                files: 0,
-                sorted: true,
-            });
+            let group = groups
+                .entry(node_set_name.clone())
+                .or_insert_with(|| TrainGroup {
+                    trains: Map::new(),
+                    files: 0,
+                    sorted: true,
+                });
             for ifn in input_file {
                 let ifn = find_component(ifn, components)
                     .with_context(|| format!("Searching spike file {ifn}"))?;
                 let file = hdf5::file::File::open(&ifn)
                     .with_context(|| format!("Opening spike file {ifn:?}"))?;
-                let spikes = file.group("spikes").with_context(|| {
-                    format!("Spike file {:?} has no /spikes group", ifn)
-                })?;
+                let spikes = file
+                    .group("spikes")
+                    .with_context(|| format!("Spike file {:?} has no /spikes group", ifn))?;
                 let spikes = spikes.group(node_set_name.as_ref()).with_context(|| {
                     format!(
                         "Spike file {:?} has no group /spikes/{}; spike groups are named after the \
@@ -807,9 +824,7 @@ pub fn read_sonata_spikes(
     let mut res = Map::new();
     for (set, group) in groups {
         let TrainGroup {
-            mut trains,
-            sorted,
-            ..
+            mut trains, sorted, ..
         } = group;
         if !sorted {
             // Same order-preserving sort as before: ascending, ties keep their
@@ -841,7 +856,6 @@ fn spike_sorting(group: &hdf5::Group) -> Option<String> {
     read_string_attr(&attr).ok()
 }
 
-
 impl Simulation {
     pub fn new(sim: &raw::Simulation) -> Result<Self> {
         span!(Level::INFO, "Building simulation from raw");
@@ -853,10 +867,8 @@ impl Simulation {
             for ty in edge_list.types.iter_mut() {
                 if let Some(Attribute::String(name)) = ty.attributes.get("dynamics_params") {
                     let fname = find_component(name, &sim.components)?;
-                    let fdata = std::io::BufReader::with_capacity(
-                        1 * 1024 * 1024,
-                        std::fs::File::open(fname)?,
-                    );
+                    let fdata =
+                        std::io::BufReader::with_capacity(1024 * 1024, std::fs::File::open(fname)?);
                     let fdata: Map<Box<str>, serde_json::Value> = serde_json::from_reader(fdata)
                         .with_context(|| format!("Parsing JSON from {name}"))?;
                     let mut param = fdata
@@ -895,7 +907,7 @@ impl Simulation {
                         if let Some(Attribute::String(name)) = attributes.get("dynamics_params") {
                             let fname = find_component(name, &sim.components)?;
                             let fdata = std::io::BufReader::with_capacity(
-                                1 * 1024 * 1024,
+                                1024 * 1024,
                                 std::fs::File::open(fname)?,
                             );
                             let fdata =
@@ -948,6 +960,7 @@ impl Simulation {
             node_populations,
             node_population_ids,
             reports: Default::default(),
+            report_table: Default::default(),
             iclamps: Default::default(),
             cv_policy,
             global_properties,
@@ -963,18 +976,22 @@ impl Simulation {
     }
 
     fn read_reports(&mut self, reports: &Map<String, raw::Report>) -> Result<()> {
-        for raw::Report {
-            cells,
-            variable_name,
-            sections,
-            enabled,
-            ..
-        } in reports.values()
-        {
-            if !enabled {
+        for (name, report) in reports.iter() {
+            let raw::Report {
+                cells,
+                variable_name,
+                module,
+                sections,
+                start_time,
+                end_time,
+                dt,
+                unit: _,
+                file_name,
+                enabled,
+            } = report;
+            if !*enabled {
                 continue;
             }
-            let gids = self.resolve_nodeset(cells)?;
             let probe = if !sections.is_empty() {
                 let sections = sections.clone();
                 if variable_name == "v" {
@@ -993,8 +1010,24 @@ impl Simulation {
             } else {
                 bail!("No clue how to probe {variable_name} on LIF cells.");
             };
+            // The runner addresses probes by (gid, tag), the tag being this
+            // index into the table, so a report's schedule travels with it.
+            let index = self.report_table.len();
+            self.report_table.push(ReportInfo {
+                name: name.clone(),
+                start: start_time.unwrap_or(0.0),
+                stop: end_time.unwrap_or(self.tfinal),
+                dt: dt.unwrap_or(self.dt),
+                file_name: file_name.clone(),
+                variable_name: variable_name.clone(),
+                module: module.clone(),
+            });
+            let gids = self.resolve_nodeset(cells)?;
             for gid in gids {
-                self.reports.entry(gid).or_default().push(probe.clone());
+                self.reports
+                    .entry(gid)
+                    .or_default()
+                    .push((index, probe.clone()));
             }
         }
         Ok(())
@@ -1403,7 +1436,7 @@ impl Simulation {
         let mut custom: Map<Box<str>, _> = Map::new();
         for (k, v) in node_type.attributes() {
             if let Attribute::Float(v) = v {
-                custom.insert(k.clone().into(), *v);
+                custom.insert(k.clone(), *v);
             }
         }
         for (k, vs) in group.custom.iter() {

@@ -29,8 +29,9 @@ tracing-subscriber = { version = "0.3.20", features = ["env-filter", "std", "ans
 name = "cantata"
 path = "src/main.rs"
 
-[build]
-rustflags = ["-C", "target-cpu=native"]
+# NOTE: no `rustflags` here. They belong in `.cargo/config.toml`, and baking
+# `-C target-cpu=native` into the package would make every build produce
+# host-specific code — wrong for a library/binary published for other machines.
 
 [profile.release]
 codegen-units = 1

@@ -19,8 +19,13 @@ use tracing::{Level, event, info_span, span};
 const DEFAULT_CHUNK_SIZE: usize = 100;
 
 #[derive(Parser)]
-#[clap(name = "sonata")]
-#[clap(version = "0.1.0-dev", author = "t.hater@fz-juelich.de")]
+// Name and version come from Cargo.toml so that `cantata --version` cannot
+// drift from the package it was built from.
+#[clap(
+    name = env!("CARGO_PKG_NAME"),
+    version = env!("CARGO_PKG_VERSION"),
+    author = "t.hater@fz-juelich.de"
+)]
 struct Cli {
     #[clap(subcommand)]
     cmd: Cmd,
@@ -62,6 +67,17 @@ enum Cmd {
         #[arg(short, long, default_value_t=DEFAULT_CHUNK_SIZE)]
         chunk_size: usize,
     },
+}
+
+impl Cmd {
+    /// The `--chunk-size` of the commands that take one; `spikes` uses the
+    /// chunk size recorded in the bundle instead.
+    fn chunk_size(&self) -> Option<usize> {
+        match self {
+            Cmd::Build { chunk_size, .. } | Cmd::Run { chunk_size, .. } => Some(*chunk_size),
+            Cmd::Spikes { .. } => None,
+        }
+    }
 }
 
 /// Write the spike inputs of a config into a bundle as one complete set.
@@ -161,7 +177,7 @@ fn build(from: &str, to: &str, chunk_size: usize, no_spikes: bool) -> Result<()>
     r#gen::write_cbor(&dat.join("sim.cbor"), &bundle).with_context(|| "Generating header data")?;
 
     let chunks = info_span!("Creating chunks");
-    (0..(sim.size + chunk_size - 1) / chunk_size)
+    (0..sim.size.div_ceil(chunk_size))
         .into_par_iter()
         .map(|idx| {
             let _guard = chunks.enter();
@@ -247,6 +263,15 @@ fn build(from: &str, to: &str, chunk_size: usize, no_spikes: bool) -> Result<()>
     std::fs::write(out.join("main.py"), include_str!("../data/main.py"))
         .with_context(|| format!("Copying simulation file {:?}", out.join("main.py")))?;
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // The runner carries a shebang; make good on it so `./main.py` works as
+        // well as the documented `python3 main.py`. Failure here is cosmetic.
+        let _ =
+            std::fs::set_permissions(out.join("main.py"), std::fs::Permissions::from_mode(0o755));
+    }
+
     Ok(())
 }
 
@@ -306,6 +331,11 @@ fn main() -> Result<()> {
         .with_max_level(tracing::Level::TRACE)
         .init();
     let cli = Cli::parse();
+    // A chunk size of 0 divides by zero in the chunk loops of `build` and in
+    // `gen`; reject it here, before any lower-level code sees it.
+    if let Some(0) = cli.cmd.chunk_size() {
+        bail!("--chunk-size must be at least 1");
+    }
     match cli.cmd {
         Cmd::Build {
             from,
