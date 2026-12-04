@@ -728,7 +728,7 @@ class recipe(A.recipe):
         self.mrfs = {}
         self.accs = {}
 
-        self._load_lock = threading.Lock()  # -- CHANGED, see mrf_of/acc_of
+        self._load_lock = threading.Lock()
 
         global REGISTRY, SPIKES
         cs = self.chunk_size
