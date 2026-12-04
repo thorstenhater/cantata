@@ -533,12 +533,6 @@ def default_threads():
 args = ap.parse_args()
 
 t_final = args.t_final
-have_timing = args.use_times
-# --use-venv and --plot are gone from the parser; the plotting code went with
-# them. The venv bootstrap below is left in place but unreachable: what it
-# installs (arbor==<pinned>) is W2.6's to fix or delete once a release is cut,
-# and until then the runner must use the interpreter it was started with.
-have_venv = False
 have_mpi = args.use_mpi
 have_gpu = args.use_gpu
 want_spike_set = args.spikes
@@ -564,26 +558,6 @@ nxt_version_str = "nxt_version[0]}.{nxt_version[1]}.{nxt_version[2]}"
 
 here = Path(__file__).parent
 
-# Setup venv, if needed
-if have_venv:
-    env = here / ".env"
-    if not Path(env).exists():
-        print(f"No .env found, setting up {here}/.env")
-        sp.run(
-            f'bash -c "/usr/bin/env python3 -mvenv {env} && source {env}/bin/activate && pip3 install arbor=={cur_version_str} matplotlib numpy pandas cbor2"',
-            shell=True,
-            check=True,
-        )
-
-    # activate our env manually and ensure it's in front
-    version = re.match(r"(\d+\.\d+)\..+", sys.version).group(1)
-    site_packages = here / ".env" / "lib" / f"python{version}" / "site-packages"
-    old_path = list(sys.path)
-    site.addsitedir(site_packages)
-    sys.real_prefix = sys.prefix
-    sys.prefix = here
-    sys.path[:0] = [item for item in list(sys.path) if item not in old_path] + sys.path
-
 from collections import defaultdict
 from time import perf_counter as pc
 
@@ -602,7 +576,7 @@ if ver:
     )
 else:
     print(f"Couldn't parse version {A.__version__}")
-    # exit(-42)
+    exit(-42)
 
 
 def load_morphology(path):
