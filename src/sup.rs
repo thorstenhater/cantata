@@ -52,18 +52,13 @@ pub fn resolve_manifest(val: &mut String, manifest: &Manifest, base: &Path) -> R
 
 #[cfg(test)]
 mod tests {
-    //! The §5.1 catalogue of ALPHA-DESIGN.md: manifest substitution and
-    //! component lookup (SUP-1 … SUP-8). Each test names its id in the doc
-    //! string, so a failure points at the work item it guards.
-    //!
-    //! Four ids assert behaviour this module does not have yet — the W1.14 list
-    //! (no substitution budget, no cycle guard, global brace stripping, and
-    //! `base.to_str().unwrap()`). Those four acceptance tests are `#[ignore]`d,
-    //! each with the defect in the reason, so the suite stays green and
-    //! `cargo test -- --ignored` lists exactly what W1.14 owes. Every one of
-    //! them has a `pin_…` companion that asserts what the code does *today*:
-    //! the pin goes red when the fix lands, which is the reminder to delete it
-    //! and un-ignore the acceptance test.
+    //! Each test names its id in the doc
+    //! string, so a failure points at the work item it guards. Four ids assert
+    //! behaviour this module does not have yet — (no substitution budget, no
+    //! cycle guard, global brace stripping, and `base.to_str().unwrap()`).
+    //! Every one of them has a `pin_…` companion that asserts what the code
+    //! does *today*: the pin goes red when the fix lands, which is the reminder
+    //! to delete it and un-ignore the acceptance test.
 
     use super::*;
     use std::path::PathBuf;
@@ -127,9 +122,7 @@ mod tests {
         out
     }
 
-    // ----------------------------------------------------------- SUP-1 -------
-
-    /// SUP-1: `$BASE_DIR` and `$COMPONENT_DIR` substitute, and the resolved
+    /// `$BASE_DIR` and `$COMPONENT_DIR` substitute, and the resolved
     /// value is the file path the caller meant.
     #[test]
     fn sup_1_base_dir_and_component_dir_substitute() {
@@ -148,14 +141,14 @@ mod tests {
         );
     }
 
-    /// SUP-1: the canonical SONATA manifest form, `$BASE_DIR` = `./`, lands
+    /// the canonical SONATA manifest form, `$BASE_DIR` = `./`, lands
     /// inside the simulation file's directory rather than beside it.
     ///
     /// This is the shape upstream examples use, and the reason the `./` rewrite
     /// has to run *after* substitution: the marker expands to a relative path,
     /// and a relative result is base-relative.
     #[test]
-    #[ignore = "SUP-1: `./x` emits base + \"/\" + \"/x\", so a canonical $BASE_DIR=\"./\" manifest yields \"base//x\" (see pin_sup_1_canonical_manifest_doubles_the_separator)"]
+    #[ignore = "`./x` emits base + \"/\" + \"/x\", so a canonical $BASE_DIR=\"./\" manifest yields \"base//x\" (see pin_sup_1_canonical_manifest_doubles_the_separator)"]
     fn sup_1_canonical_manifest_is_base_relative() {
         let base = Path::new("/sim/case");
         let m = manifest(&[("$BASE_DIR", "./"), ("$COMPONENT_DIR", "./components")]);
@@ -169,7 +162,7 @@ mod tests {
         );
     }
 
-    /// SUP-1 (pin of today): a `./` result gets a second separator.
+    /// a `./` result gets a second separator.
     ///
     /// `strip_prefix("./")` leaves a leading `/` when the marker's value ends in
     /// one — which `{"$BASE_DIR": "./"}`, the commonest manifest entry there is,
@@ -189,9 +182,9 @@ mod tests {
         );
     }
 
-    /// SUP-1: `${K}` means the same thing as `$K`.
+    /// `${K}` means the same thing as `$K`.
     #[test]
-    #[ignore = "SUP-1 / W1.14: the brace form is rejected as an unresolved marker (see pin_sup_1_brace_form_is_an_unresolved_marker)"]
+    #[ignore = "the brace form is rejected as an unresolved marker (see pin_sup_1_brace_form_is_an_unresolved_marker)"]
     fn sup_1_brace_form_equals_plain_form() {
         let base = Path::new("/sim/case");
         let m = manifest(&[("$BASE_DIR", "./"), ("$COMPONENT_DIR", "./components")]);
@@ -214,7 +207,7 @@ mod tests {
         }
     }
 
-    /// SUP-1 (pin of today): a brace-wrapped marker resolves to nothing at all.
+    /// a brace-wrapped marker resolves to nothing at all.
     ///
     /// `{` and `}` are folded into `$` before the substitution runs, so
     /// `${BASE_DIR}` becomes `$$BASE_DIR$`: the key matches the middle of it and
@@ -236,10 +229,8 @@ mod tests {
         );
     }
 
-    // ----------------------------------------------------------- SUP-2 -------
-
-    /// SUP-2: a chained substitution terminates and resolves, whichever
-    /// direction the chain runs.
+    /// a chained substitution terminates and resolves, whichever direction the
+    /// chain runs.
     ///
     /// `Map` is a `BTreeMap`, so keys are visited in sorted order and one pass
     /// can hit the tail of a chain before its head; the restart-on-replace loop
@@ -266,8 +257,6 @@ mod tests {
         assert_eq!(resolved("$A/f", &deep, base), "/sim/case/one/two/f");
     }
 
-    // ----------------------------------------------------------- SUP-3 -------
-
     /// Resolve a self-referencing key in a thread: `None` if it was still
     /// spinning after `budget`, `Some(is_error)` if it finished.
     ///
@@ -291,24 +280,23 @@ mod tests {
         }
     }
 
-    /// SUP-3 (pin of today): a self-referencing key never terminates.
+    /// a self-referencing key never terminates.
     ///
     /// `$a` expands to `$a`, so `continue 'a` restarts forever: `cantata build`
     /// on such a manifest hangs instead of failing, and nothing in the crate
-    /// bounds the loop. Delete this pin when W1.14 adds a budget or a cycle
-    /// guard and sup_3_self_reference_is_an_error goes green.
+    /// bounds the loop.
     #[test]
     fn pin_sup_3_self_reference_never_terminates() {
         assert!(
             self_reference_outcome(Duration::from_millis(200)).is_none(),
-            "W1.14 looks fixed: a self-referencing manifest key now terminates. \
+            "Fixed: a self-referencing manifest key now terminates. \
              Un-ignore sup_3_self_reference_is_an_error and delete this pin."
         );
     }
 
-    /// SUP-3: a self-referencing key is an error, not a hang.
+    /// a self-referencing key is an error, not a hang.
     #[test]
-    #[ignore = "SUP-3 / W1.14: no substitution budget and no cycle guard in resolve_manifest"]
+    #[ignore = "no substitution budget and no cycle guard in resolve_manifest"]
     fn sup_3_self_reference_is_an_error() {
         match self_reference_outcome(Duration::from_secs(5)) {
             None => panic!("resolve_manifest did not terminate on a self-referencing key"),
@@ -317,9 +305,7 @@ mod tests {
         }
     }
 
-    // ----------------------------------------------------------- SUP-4 -------
-
-    /// SUP-4: an unresolved marker is an error that quotes both the offending
+    /// an unresolved marker is an error that quotes both the offending
     /// value and the manifest that could not resolve it.
     ///
     /// The message is the product here: an upstream config with a manifest entry
@@ -344,7 +330,7 @@ mod tests {
         );
     }
 
-    /// SUP-4: a marker that only appears *after* a chain is still caught.
+    /// a marker that only appears *after* a chain is still caught.
     ///
     /// `$A` is defined, `$B` is not: the chain resolves as far as it can and the
     /// leftover marker has to stop the build rather than leave a path with a `$`
@@ -362,9 +348,7 @@ mod tests {
         assert_eq!(val, "$B/deep/f.h5");
     }
 
-    // ----------------------------------------------------------- SUP-5 -------
-
-    /// SUP-5: braces that are not part of a marker survive untouched.
+    /// braces that are not part of a marker survive untouched.
     #[test]
     #[ignore = "SUP-5 / W1.14: braces are folded into `$` globally, so a value that legitimately contains them is corrupted"]
     fn sup_5_non_marker_braces_survive_untouched() {
@@ -379,7 +363,7 @@ mod tests {
         }
     }
 
-    /// SUP-5 (pin of today): a value containing braces is not preserved.
+    /// a value containing braces is not preserved.
     ///
     /// Asserted loosely on purpose — it accepts *either* failure shape, because
     /// which one depends on whether braces are stripped or folded into `$`, and
@@ -400,9 +384,7 @@ mod tests {
         );
     }
 
-    // ----------------------------------------------------------- SUP-6 -------
-
-    /// SUP-6: `./x` and `x` both resolve against the base directory.
+    /// `./x` and `x` both resolve against the base directory.
     #[test]
     fn sup_6_relative_forms_resolve_against_base() {
         let base = Path::new("/sim/case");
@@ -427,9 +409,7 @@ mod tests {
         assert_eq!(resolved("$EXT/nodes.h5", &m, base), "/elsewhere/nodes.h5");
     }
 
-    // ----------------------------------------------------------- SUP-7 -------
-
-    /// SUP-7: the first hit wins, and "first" is `components` key order.
+    /// the first hit wins, and "first" is `components` key order.
     ///
     /// `find_component` iterates `components.values()`, and `Map` is a
     /// `BTreeMap`, so insertion order is irrelevant: the entry with the
@@ -456,7 +436,7 @@ mod tests {
         );
     }
 
-    /// SUP-7: a component that does not hold the file is skipped, not fatal.
+    /// a component that does not hold the file is skipped, not fatal.
     #[test]
     fn sup_7_search_continues_past_a_miss() {
         let tmp = TmpDir::new("find2");
@@ -473,7 +453,7 @@ mod tests {
         assert_eq!(found, holder.join("m.acc"));
     }
 
-    /// SUP-7: a miss names the file.
+    /// a miss names the file.
     #[test]
     fn sup_7_miss_names_the_file() {
         let tmp = TmpDir::new("find3");
@@ -491,8 +471,6 @@ mod tests {
         }
     }
 
-    // ----------------------------------------------------------- SUP-8 -------
-
     #[cfg(unix)]
     fn non_utf8_base(name: &str) -> PathBuf {
         use std::os::unix::ffi::OsStringExt;
@@ -501,12 +479,12 @@ mod tests {
         PathBuf::from(std::ffi::OsString::from_vec(bytes))
     }
 
-    /// SUP-8 (pin of today): a non-UTF8 base path panics.
+    /// a non-UTF8 base path panics.
     ///
     /// `base.to_str().unwrap()` — the A1 class: a path the *filesystem* accepts
     /// aborts the process instead of returning an error naming it. Covers the
-    /// relative branch (sup.rs:48); the `./` branch (sup.rs:43) unwraps the same
-    /// way and is covered by the acceptance test.
+    /// relative branch (sup.rs:48); the `./` branch (sup.rs:43) unwraps the
+    /// same way and is covered by the acceptance test.
     #[cfg(unix)]
     #[test]
     #[should_panic]
@@ -516,10 +494,10 @@ mod tests {
         let _ = resolve_manifest(&mut val, &Manifest::new(), &base);
     }
 
-    /// SUP-8: a non-UTF8 base path is an error that names the path.
+    /// a non-UTF8 base path is an error that names the path.
     #[cfg(unix)]
     #[test]
-    #[ignore = "SUP-8 / W1.14: base.to_str().unwrap() at sup.rs:43 and sup.rs:48 must become an error"]
+    #[ignore = "base.to_str().unwrap() at sup.rs:43 and sup.rs:48 must become an error"]
     fn sup_8_non_utf8_base_is_a_typed_error() {
         let base = non_utf8_base("/sim/case");
         let lossy = base.to_string_lossy().to_string();

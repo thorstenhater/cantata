@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     Map,
-    err::{Context, Result, anyhow},
+    err::{Context, Result, anyhow, bail},
     sup::{Components, Manifest, resolve_manifest},
 };
 
@@ -229,6 +229,11 @@ pub enum Input {
         mesh_files_dir: String,
         resistance: f64,
         waveform: Waveform,
+        /// Not documented for this input type, accepted anyway: it is the only
+        /// config-side way to keep an untranslatable input in a file that is
+        /// otherwise fine.
+        #[serde(default = "yes")]
+        enabled: bool,
     },
     #[serde(rename = "csv")]
     CSV {
@@ -236,6 +241,8 @@ pub enum Input {
         node_set: Option<NodeSet>,
         rates: Option<String>,
         file: Option<String>,
+        #[serde(default = "yes")]
+        enabled: bool,
     },
     #[serde(rename = "nwb")]
     NWB {
@@ -244,6 +251,8 @@ pub enum Input {
         file: String,
         sweep_id: u32,
         downsample: f64,
+        #[serde(default = "yes")]
+        enabled: bool,
     },
     #[serde(rename = "syn_activity")]
     SynActivity {
@@ -252,9 +261,110 @@ pub enum Input {
         #[serde(deserialize_with = "maybe_vec")]
         timestamps: Vec<f64>,
         node_set: NodeSet,
+        #[serde(default = "yes")]
+        enabled: bool,
     },
     #[serde(rename = "movie")]
-    Movie { module: String },
+    Movie {
+        module: String,
+        #[serde(default = "yes")]
+        enabled: bool,
+    },
+}
+
+/// The `input_type` values cantata can translate today (W1.4). Everything else
+/// still *parses* — one unusable input must not void a file whose remaining
+/// inputs are translatable — and is then refused by name rather than dropped.
+pub const TRANSLATED_INPUT_TYPES: [&str; 2] = ["current_clamp", "spikes"];
+
+impl Input {
+    /// The `input_type` tag as the config spells it.
+    pub fn input_type(&self) -> &'static str {
+        match self {
+            Input::CurrentClamp { .. } => "current_clamp",
+            Input::Spikes { .. } => "spikes",
+            Input::LFP { .. } => "lfp",
+            Input::CSV { .. } => "csv",
+            Input::NWB { .. } => "nwb",
+            Input::SynActivity { .. } => "syn_activity",
+            Input::Movie { .. } => "movie",
+        }
+    }
+
+    /// `enabled`, which only `current_clamp` documents but every input accepts.
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            Input::CurrentClamp { enabled, .. }
+            | Input::LFP { enabled, .. }
+            | Input::CSV { enabled, .. }
+            | Input::NWB { enabled, .. }
+            | Input::SynActivity { enabled, .. }
+            | Input::Movie { enabled, .. } => *enabled,
+            // A spike input with no file does nothing, and `spikes` is read on a
+            // path of its own; there is no `enabled` to ask.
+            Input::Spikes { .. } => true,
+        }
+    }
+
+    /// `Some(reason)` when nothing in the translation reads this input, `None`
+    /// when it is one of [`TRANSLATED_INPUT_TYPES`] (W1.4).
+    pub fn unsupported(&self) -> Option<&'static str> {
+        match self {
+            Input::CurrentClamp { .. } | Input::Spikes { .. } => None,
+            Input::LFP { .. } => Some(
+                "extracellular stimulation needs a transfer resistance per target, which cantata \
+                 does not compute",
+            ),
+            Input::CSV { .. } => Some(
+                "rate-driven input has to become a spike generator, which cantata does not build \
+                 (see W1.17)",
+            ),
+            Input::NWB { .. } => Some("NWB sweep protocols are not read"),
+            Input::SynActivity { .. } => Some("direct synaptic-activity input is not read"),
+            Input::Movie { .. } => Some("image-driven input is not read"),
+        }
+    }
+}
+
+/// Refuse every enabled input cantata cannot translate, naming each one, the
+/// reason, and what *is* translated (W1.4, gate A2).
+///
+/// Before this, `csv`, `nwb`, `lfp`, `syn_activity` and `movie` parsed and were
+/// then never looked at, so the run completed with a stimulus missing — a
+/// plausible raster built from less input than the config asked for.
+///
+/// An unsupported input with `"enabled": false` is skipped with a note: that is
+/// the config's own statement that the input is not part of this run, and the
+/// alternative — refusing to read the file at all — would make an intentionally
+/// disabled input indistinguishable from a forgotten one.
+pub fn check_translatable(inputs: &Inputs) -> Result<()> {
+    let mut refused = Vec::new();
+    for (name, input) in inputs {
+        let Some(reason) = input.unsupported() else {
+            continue;
+        };
+        if input.is_enabled() {
+            refused.push(format!(
+                "  input {name:?} has input_type {:?}: {reason}",
+                input.input_type()
+            ));
+        } else {
+            eprintln!(
+                "[NOTE] input {name:?} has input_type {:?}, which cantata cannot translate, but \
+                 it is disabled: skipping.",
+                input.input_type()
+            );
+        }
+    }
+    if !refused.is_empty() {
+        bail!(
+            "This config asks for input cantata cannot translate:\n{}\nTranslated input types \
+             are {TRANSLATED_INPUT_TYPES:?}. Drop the input, or set \"enabled\": false on it to \
+             say that it is deliberately not part of this run.",
+            refused.join("\n")
+        );
+    }
+    Ok(())
 }
 
 impl Input {
@@ -515,6 +625,11 @@ impl Simulation {
             .values_mut()
             .try_for_each(|i| i.resolve_manifest(&raw.manifest, base_dir))?;
 
+        // W1.4: refuse input cantata cannot translate, here rather than in the
+        // build, so that every reader of a config — `build` and `spikes` alike —
+        // gives the same answer.
+        check_translatable(&raw.inputs).with_context(|| format!("Checking inputs of {path:?}"))?;
+
         Ok(Simulation {
             run: raw.run,
             target_simulator: raw.target_simulator,
@@ -526,5 +641,176 @@ impl Simulation {
             reports: raw.reports,
             node_sets,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! ALPHA-DESIGN.md §5.2 (config schema) and the W1.4 input policy.
+    //!
+    //! W1.4 is the policy half: `csv`, `nwb`, `lfp`, `syn_activity` and `movie`
+    //! parsed fine and were then never read, so a build silently produced a raster
+    //! from less stimulus than the config asked for (§5.2 gate A2). The id of each
+    //! test is the id of the work item it guards. Like the §5.1 tests, these build
+    //! their config fragments as JSON rather than as Rust values, so they exercise
+    //! the wire format.
+
+    use super::*;
+    use serde_json::json;
+
+    /// A `current_clamp` input as a config spells it.
+    fn current_clamp() -> Value {
+        json!({"input_type": "current_clamp", "module": "linear", "amp": [0.1], "delay": [0.0],
+               "duration": [100.0], "node_set": "cells"})
+    }
+
+    /// A `spikes` input as a config spells it.
+    fn spikes() -> Value {
+        json!({"input_type": "spikes", "module": "sonata", "input_file": "s.h5",
+               "node_set": "cells"})
+    }
+
+    /// One input of each type cantata parses but cannot translate, with the tag a
+    /// config has to use for it.
+    fn untranslatable_cases() -> Vec<(&'static str, Value)> {
+        vec![
+            (
+                "csv",
+                json!({"input_type": "csv", "module": "builtin", "rates": "rates.h5",
+                           "node_set": "cells"}),
+            ),
+            (
+                "nwb",
+                json!({"input_type": "nwb", "module": "pynwb", "node_set": "cells",
+                           "file": "a.nwb", "sweep_id": 1, "downsample": 1.0}),
+            ),
+            (
+                "lfp",
+                json!({"input_type": "lfp", "node_set": "cells", "module": "osc",
+                           "positions_file": "p.h5", "mesh_files_dir": "meshes",
+                           "resistance": 1.0,
+                           "waveform": {"shape": "sine", "del": 0.0, "amp": 1.0, "dur": 10.0,
+                                        "freq": 1.0}}),
+            ),
+            (
+                "syn_activity",
+                json!({"input_type": "syn_activity", "module": "m",
+                                    "precell_filter": {}, "timestamps": [1.0],
+                                    "node_set": "cells"}),
+            ),
+            (
+                "movie",
+                json!({"input_type": "movie", "module": "multiscale"}),
+            ),
+        ]
+    }
+
+    /// Parse a whole `inputs` object, so the tests go through the wire format.
+    fn inputs(entries: &[(&str, Value)]) -> Inputs {
+        let mut obj = serde_json::Map::<String, Value>::new();
+        for (name, body) in entries {
+            obj.insert((*name).to_string(), (*body).clone());
+        }
+        serde_json::from_value::<Inputs>(Value::Object(obj))
+            .expect("an untranslatable input must still parse; failing to parse is W1.3, not W1.4")
+    }
+
+    /// W1.4: every input type cantata cannot translate is refused, named, and the
+    /// error says which types *are* translated.
+    ///
+    /// The name matters as much as the refusal: a config holds several inputs, and
+    /// "unsupported input type" without one sends the user hunting through the file.
+    #[test]
+    fn w1_4_untranslatable_inputs_are_refused_by_name() {
+        for (tag, body) in untranslatable_cases() {
+            let inputs = inputs(&[("a_clamp", current_clamp()), ("offender", body)]);
+            let err = check_translatable(&inputs)
+                .expect_err(&format!("{tag} must not be accepted silently"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("offender"),
+                "{tag}: must name the input: {msg}"
+            );
+            assert!(msg.contains(tag), "{tag}: must name the input_type: {msg}");
+            for ok in TRANSLATED_INPUT_TYPES {
+                assert!(
+                    msg.contains(ok),
+                    "{tag}: must list {ok} as translated: {msg}"
+                );
+            }
+            assert!(
+                msg.contains("enabled"),
+                "{tag}: the refusal must give the way out: {msg}"
+            );
+        }
+    }
+
+    /// W1.4: what cantata does translate is accepted, and the check is silent.
+    #[test]
+    fn w1_4_translatable_inputs_are_accepted() {
+        let inputs = inputs(&[("clamp", current_clamp()), ("driver", spikes())]);
+        check_translatable(&inputs).expect("current_clamp and spikes are translated");
+    }
+
+    /// W1.4: `enabled: false` is the config's own way to keep an untranslatable
+    /// input in a file that is otherwise fine.
+    #[test]
+    fn w1_4_disabled_untranslatable_input_is_skipped() {
+        for (tag, mut body) in untranslatable_cases() {
+            body.as_object_mut()
+                .unwrap()
+                .insert("enabled".into(), json!(false));
+            let inputs = inputs(&[("offender", body)]);
+            check_translatable(&inputs)
+                .unwrap_or_else(|e| panic!("{tag} with enabled=false must be skipped, got {e}"));
+        }
+    }
+
+    /// W1.4: an absent `enabled` means the input is part of the run.
+    ///
+    /// This default is what keeps the escape hatch from becoming the silent failure
+    /// it replaces: were `enabled` to default to false, a typo in the key would drop
+    /// the stimulus without a word, which is the original defect.
+    #[test]
+    fn w1_4_absent_enabled_means_enabled() {
+        for (tag, body) in untranslatable_cases() {
+            assert!(
+                !body.as_object().unwrap().contains_key("enabled"),
+                "{tag}: the fixture must omit enabled"
+            );
+            let inputs = inputs(&[("offender", body)]);
+            for input in inputs.values() {
+                assert!(input.is_enabled(), "{tag} must default to enabled");
+            }
+            assert!(
+                check_translatable(&inputs).is_err(),
+                "{tag} without an enabled key must be refused, not skipped"
+            );
+        }
+        assert!(
+            inputs(&[("clamp", current_clamp())])["clamp"].is_enabled(),
+            "a translated input defaults to enabled as well"
+        );
+    }
+
+    /// W1.4 (schema): the tag of every variant is the string a config spells,
+    /// including where the Rust name differs from it.
+    ///
+    /// `Movie`/`movie` and `SynActivity`/`syn_activity` are the two that fail
+    /// silently if a `serde(rename)` is dropped: the variant still compiles, and the
+    /// config simply stops parsing.
+    #[test]
+    fn w1_4_the_tag_of_every_variant_is_what_the_config_spells() {
+        let mut cases = untranslatable_cases();
+        cases.push(("current_clamp", current_clamp()));
+        cases.push(("spikes", spikes()));
+        for (tag, body) in cases {
+            let inputs = inputs(&[("x", body)]);
+            assert_eq!(
+                inputs["x"].input_type(),
+                tag,
+                "the input_type tag of {tag} drifted"
+            );
+        }
     }
 }

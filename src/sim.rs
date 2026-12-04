@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{anyhow, bail};
 use hdf5_metno as hdf5;
 use serde::{Deserialize, Serialize};
-use std::{fs::File, str::FromStr};
+use std::{fs::File, path::Path, str::FromStr};
 use tracing::{Level, event, span};
 
 /// Model types currently known to SONATA
@@ -68,6 +68,45 @@ pub enum ModelType {
     },
 }
 
+/// The `model_type` values cantata can build a cell from (W1.5). A value the
+/// parser does not know — `population` (BMTK's rate-based cells) is the corpus
+/// case — is refused by the type-table reader, which names the row and lists
+/// these.
+pub const TRANSLATED_MODEL_TYPES: [&str; 3] = ["biophysical", "point_neuron", "virtual"];
+
+impl ModelType {
+    /// The `model_type` tag as `node_types.csv` spells it.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            ModelType::Biophysical { .. } => "biophysical",
+            ModelType::Single { .. } => "single_compartment",
+            ModelType::Point { .. } => "point_neuron",
+            ModelType::Virtual { .. } => "virtual",
+        }
+    }
+
+    /// The cell kind cantata writes for this type, or the reason it cannot
+    /// (W1.5).
+    ///
+    /// `single_compartment` was a `todo!()`, so one such row panicked the build
+    /// of an otherwise translatable network. It stays an error — §5.10 puts it
+    /// outside the alpha — but now says what is missing.
+    pub fn cell_kind(&self) -> Result<u32> {
+        match self {
+            ModelType::Biophysical { .. } => Ok(KIND_CABLE),
+            ModelType::Point { .. } => Ok(KIND_LIF),
+            ModelType::Virtual { .. } => Ok(KIND_SOURCE),
+            ModelType::Single { .. } => bail!(
+                "model_type {:?} is not translated; translated model types are \
+                 {TRANSLATED_MODEL_TYPES:?}. A single-compartment cell is neither a cable cell \
+                 (there is no morphology to compile) nor a LIF cell (its SONATA dynamics are \
+                 conductance-based, not leak parameters), so cantata has nothing to build it from.",
+                self.tag()
+            ),
+        }
+    }
+}
+
 /// Types are defined in CSV files with one named column for each attribute.
 /// Separator is a single space.
 /// Non scalar attributes may be given provided values are quoted and their
@@ -97,14 +136,84 @@ pub struct NodeType {
     pub dynamics: Map<Box<str>, f64>,
 }
 
+/// A type-table column value that means "no value" (W1.6).
+///
+/// Allen's `*_node_types.csv` files carry these as literal strings and several
+/// spellings are in circulation: `NULL` and `NONE` both appear in
+/// `cortex_node_types.csv`. Only the literal `NULL` was dropped, so `NONE` went
+/// on to become a resource lookup — `Couldn't find required resource NONE` —
+/// which reads as a missing file rather than as an empty column.
+fn is_sentinel(value: &Attribute) -> bool {
+    matches!(
+        value,
+        Attribute::String(s) if matches!(s.trim().to_ascii_lowercase().as_str(), "" | "null" | "none")
+    )
+}
+
+/// Drop every sentinel of one row's attributes and count the columns that
+/// carried one (W1.6).
+fn drop_sentinels(attributes: &mut Map<Box<str>, Attribute>, dropped: &mut Map<Box<str>, usize>) {
+    let hit = attributes
+        .iter()
+        .filter(|(_, v)| is_sentinel(v))
+        .map(|(k, _)| k.clone())
+        .collect::<Vec<_>>();
+    for column in &hit {
+        *dropped.entry(column.clone()).or_insert(0) += 1;
+    }
+    attributes.retain(|k, _| !hit.contains(k));
+}
+
+/// Report a table's sentinels once per column (W1.6).
+///
+/// Once per column, not once per row: a sentinel is a property of the column,
+/// and 500 identical warnings teach nothing about the 501st row.
+fn report_sentinels(dropped: &Map<Box<str>, usize>, table: &str, path: &Path) {
+    for (column, rows) in dropped {
+        eprintln!(
+            "[NOTE] {table} {}: dropped {rows} sentinel value(s) (one of NULL, NONE, null, none, \
+             empty) from column {column}",
+            path.display(),
+        );
+    }
+}
+
+/// Read one of the space-separated type tables (`node_types.csv`,
+/// `edge_types.csv`).
+///
+/// A row that will not deserialize names the file and which data row it is
+/// (W1.5). The old code collected the whole table into one `Result`, so
+/// `unknown variant population, expected one of …` arrived without a row number
+/// and read as "this file is broken" instead of "row 7 of it".
+fn read_type_table<T: serde::de::DeserializeOwned, R: std::io::Read>(
+    rd: R,
+    path: &Path,
+) -> Result<Vec<T>> {
+    let mut rdr = csv::ReaderBuilder::new().delimiter(b' ').from_reader(rd);
+    let mut rows = Vec::new();
+    for (n, row) in rdr.deserialize().enumerate() {
+        match row {
+            Ok(row) => rows.push(row),
+            Err(e) => bail!(
+                "Cannot read data row {} of {} (the header is the line before it): {e}",
+                n + 1,
+                path.display()
+            ),
+        }
+    }
+    Ok(rows)
+}
+
 impl NodeType {
-    fn clean_up(&mut self) {
+    /// Drop the sentinel values of this row's attributes, counting the columns
+    /// they appeared in (W1.6).
+    fn clean_up(&mut self, dropped: &mut Map<Box<str>, usize>) {
         match &mut self.model_type {
             ModelType::Biophysical { attributes, .. }
             | ModelType::Single { attributes, .. }
             | ModelType::Point { attributes, .. }
             | ModelType::Virtual { attributes } => {
-                attributes.retain(|_, v| !matches!(v, Attribute::String(s) if s == "NULL"));
+                drop_sentinels(attributes, dropped);
             }
         }
     }
@@ -183,14 +292,11 @@ impl NodeList {
             1024 * 1024,
             File::open(&path).with_context(|| format!("Opening {path:?}"))?,
         );
-        let mut tys = csv::ReaderBuilder::new()
-            .delimiter(b' ')
-            .from_reader(rd)
-            .deserialize()
-            .map(|it| it.map_err(anyhow::Error::from))
-            .collect::<Result<Vec<NodeType>>>()
+        let mut tys = read_type_table::<NodeType, _>(rd, &path)
             .with_context(|| format!("Parsing node types {path:?}"))?;
-        tys.iter_mut().for_each(|ty| ty.clean_up());
+        let mut dropped = Map::new();
+        tys.iter_mut().for_each(|ty| ty.clean_up(&mut dropped));
+        report_sentinels(&dropped, "node types", &path);
         let path = &nodes.nodes;
         let path = std::path::PathBuf::from_str(&nodes.nodes)
             .map_err(anyhow::Error::from)
@@ -291,13 +397,9 @@ struct EdgeType {
 }
 
 impl EdgeType {
-    fn clean_up_mut(&mut self) {
-        self.attributes
-            .retain(|_, v| !matches!(v, Attribute::String(s) if s == "NULL"));
-    }
-    fn clean_up(mut self) -> Self {
-        self.clean_up_mut();
-        self
+    /// Drop this row's sentinel attributes, counting columns (W1.6).
+    fn clean_up(&mut self, dropped: &mut Map<Box<str>, usize>) {
+        drop_sentinels(&mut self.attributes, dropped);
     }
 }
 
@@ -426,6 +528,7 @@ impl EdgePopulation {
         let mut groups = Vec::new();
         while let Ok(group) = population.group(&format!("{group_id}")) {
             event!(name: "EdgeGroup", Level::INFO, "group={group_id}");
+            let where_ = format!("edge group {group_id} of population {name}");
             let mut dynamics = Map::new();
             if let Ok(dynamics_params) = group.group("dynamics_params") {
                 for param in dynamics_params.datasets()?.iter() {
@@ -435,35 +538,11 @@ impl EdgePopulation {
                     dynamics.insert(name, values);
                 }
             }
-            let x = group.dataset("afferent_section_xcoords").ok().map(|ds| {
-                ds.read_1d::<f32>()
-                    .unwrap_or_else(|_| panic!("Extracting group position from id {group_id}"))
-                    .to_vec()
-            });
-
-            let y = group.dataset("afferent_section_ycoords").ok().map(|ds| {
-                ds.read_1d::<f32>()
-                    .unwrap_or_else(|_| panic!("Extracting group position from id {group_id}"))
-                    .to_vec()
-            });
-
-            let z = group.dataset("afferent_section_zcoords").ok().map(|ds| {
-                ds.read_1d::<f32>()
-                    .unwrap_or_else(|_| panic!("Extracting group position from id {group_id}"))
-                    .to_vec()
-            });
-
-            let weight = group.dataset("syn_weight").ok().map(|ds| {
-                ds.read_1d::<f32>()
-                    .unwrap_or_else(|_| panic!("Extracting group position from id {group_id}"))
-                    .to_vec()
-            });
-
-            let delay = group.dataset("delay").ok().map(|ds| {
-                ds.read_1d::<f32>()
-                    .unwrap_or_else(|_| panic!("Extracting group position from id {group_id}"))
-                    .to_vec()
-            });
+            let x = group_floats(&group, "afferent_section_xcoords", &where_)?;
+            let y = group_floats(&group, "afferent_section_ycoords", &where_)?;
+            let z = group_floats(&group, "afferent_section_zcoords", &where_)?;
+            let weight = group_floats(&group, "syn_weight", &where_)?;
+            let delay = group_floats(&group, "delay", &where_)?;
 
             groups.push(EdgeGroup {
                 id: group_id,
@@ -505,6 +584,168 @@ fn get_dataset<T: hdf5::H5Type + Clone>(g: &hdf5::Group, nm: &str) -> Result<Vec
         .to_vec())
 }
 
+/// Read a per-edge float dataset as `f32`, or `Ok(None)` when the group does not
+/// carry it.
+///
+/// Two things this fixes about the old inline read, which panicked with
+/// `Extracting group position from id N` on any dataset it could not coerce:
+/// a float64 dataset — legal for SONATA, and what several writers emit — is now
+/// read and narrowed, and a genuinely unreadable one is an error naming the
+/// group and the dataset (A1: no panic on data).
+fn group_floats(group: &hdf5::Group, dataset: &str, where_: &str) -> Result<Option<Vec<f32>>> {
+    let Ok(ds) = group.dataset(dataset) else {
+        return Ok(None);
+    };
+    if let Ok(v) = ds.read_1d::<f32>() {
+        return Ok(Some(v.to_vec()));
+    }
+    match ds.read_1d::<f64>() {
+        Ok(v) => Ok(Some(v.iter().map(|x| *x as f32).collect())),
+        Err(e) => Err(anyhow!(
+            "Reading dataset {dataset} of {where_}: neither float32 nor float64 ({e}); the \
+             dataset exists but cannot be read as numbers."
+        )),
+    }
+}
+
+/// One required per-edge value: is it present, and if not, where it should have
+/// come from. `have` is the group's dataset, `column` the edge-type column that
+/// can stand in for the whole population, `max_index` the largest group index the
+/// edges of this pair address.
+fn one_value(
+    what: &'static str,
+    dataset: &str,
+    column: &str,
+    have: Option<&Vec<f32>>,
+    ty: &EdgeType,
+    max_index: usize,
+) -> Option<(&'static str, String)> {
+    match have {
+        Some(ds) if ds.len() > max_index => None,
+        Some(ds) => Some((
+            what,
+            format!(
+                "{dataset} has {} entries, index {max_index} is needed",
+                ds.len()
+            ),
+        )),
+        None if ty.attributes.get(column).is_some_and(|a| !is_sentinel(a)) => None,
+        None => Some((
+            what,
+            format!(
+                "no {dataset} dataset in the edge group, and no {column} column in the edge types file"
+            ),
+        )),
+    }
+}
+
+/// What `reify_edges` will not be able to fill in for an edge of type `ty` in
+/// `group` (W1.8).
+fn missing_edge_values(
+    group: Option<&EdgeGroup>,
+    ty: &EdgeType,
+    max_index: usize,
+) -> Vec<(&'static str, String)> {
+    // A synapse position needs all three coordinates, so they are collected into
+    // one deficit naming exactly which are absent.
+    let mut coords = Vec::new();
+    for (dataset, have) in [
+        ("afferent_section_xcoords", group.and_then(|g| g.x.as_ref())),
+        ("afferent_section_ycoords", group.and_then(|g| g.y.as_ref())),
+        ("afferent_section_zcoords", group.and_then(|g| g.z.as_ref())),
+    ] {
+        if let Some((_, why)) = one_value("synapse position", dataset, dataset, have, ty, max_index)
+        {
+            coords.push(format!("{dataset}: {why}"));
+        }
+    }
+    let mut missing = Vec::new();
+    if !coords.is_empty() {
+        missing.push(("synapse position", coords.join("; ")));
+    }
+    for (what, dataset) in [
+        ("synaptic weight", "syn_weight"),
+        ("conduction delay", "delay"),
+    ] {
+        let have = group.and_then(|g| match dataset {
+            "syn_weight" => g.weight.as_ref(),
+            _ => g.delay.as_ref(),
+        });
+        if let Some(deficit) = one_value(what, dataset, dataset, have, ty, max_index) {
+            missing.push(deficit);
+        }
+    }
+    missing
+}
+
+/// Refuse an edge population that cannot place its synapses, once per population
+/// and with the number of affected edges (W1.8).
+///
+/// Staying fatal is the decision, not the accident: in the bundle a synapse *is*
+/// its position, so a build that carried on would produce a network whose
+/// connections sit somewhere other than where the model puts them. What was wrong
+/// was the granularity — the message came from the first offending edge index
+/// inside `reify_edges`, so a population missing a whole column read as one bad
+/// edge, and only the Readme said which datasets are required.
+fn check_edge_placement(populations: &[EdgePopulation], types: &[EdgeType]) -> Result<()> {
+    let mut reports = Vec::new();
+    for pop in populations {
+        // Edges per (type, group) pair, and the largest group index that pair
+        // addresses.
+        let mut pairs: Map<(u32, u32), (usize, usize)> = Map::new();
+        // All three datasets were checked to have the same length when the
+        // population was read, so one index addresses all of them.
+        for edge in 0..pop.type_ids.len() {
+            let entry = pairs
+                .entry((pop.type_ids[edge], pop.group_ids[edge]))
+                .or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.max(pop.group_indices[edge] as usize);
+        }
+        let mut lines = Vec::new();
+        for ((type_id, group_id), (edges, max_index)) in &pairs {
+            // A type that is not in the table at all is reported by the lookup in
+            // `reify_edges`, which names the edge; it is not a placement problem.
+            let Some(ty) = types.iter().find(|t| t.type_id == *type_id) else {
+                continue;
+            };
+            let group = pop.groups.iter().find(|g| g.id == *group_id);
+            if group.is_none() {
+                lines.push(format!(
+                    "edge type {type_id}: there is no edge group {group_id} in this population, so \
+                     nothing can be read for {edges} edges"
+                ));
+                continue;
+            }
+            for (what, why) in missing_edge_values(group, ty, *max_index) {
+                lines.push(format!(
+                    "edge type {type_id} of edge group {group_id}: no {what} for {edges} edges \
+                     ({why})"
+                ));
+            }
+        }
+        if !lines.is_empty() {
+            reports.push(format!(
+                "edge population {} ({} edges):\n  {}",
+                pop.name,
+                pop.size,
+                lines.join("\n  ")
+            ));
+        }
+    }
+    if !reports.is_empty() {
+        bail!(
+            "These edge populations cannot place their synapses:\n\n{}\n\nPosition, weight and \
+             delay are part of the translation, not decoration: without them cantata would build a \
+             network whose connections sit in the wrong place or are absent, so the build stops \
+             here. Either add the listed datasets under /edges/<population>/<group>/, or give them \
+             as columns of the edge types file, which sets one value per edge type.",
+            reports.join("\n\n")
+        );
+    }
+    Ok(())
+}
+
 impl EdgeList {
     fn new(edges: &raw::Edges) -> Result<Self> {
         let path = &edges.types;
@@ -516,13 +757,11 @@ impl EdgeList {
             1024 * 1024,
             File::open(&path).with_context(|| format!("Opening {path:?}"))?,
         );
-        let types = csv::ReaderBuilder::new()
-            .delimiter(b' ')
-            .from_reader(rd)
-            .deserialize()
-            .map(|it| it.map(EdgeType::clean_up).map_err(anyhow::Error::from))
-            .collect::<Result<Vec<EdgeType>>>()
+        let mut types = read_type_table::<EdgeType, _>(rd, &path)
             .with_context(|| format!("Parsing edge types {path:?}"))?;
+        let mut dropped = Map::new();
+        types.iter_mut().for_each(|ty| ty.clean_up(&mut dropped));
+        report_sentinels(&dropped, "edge types", &path);
 
         let path = &edges.edges;
         let path = std::path::PathBuf::from_str(&edges.edges)
@@ -537,6 +776,7 @@ impl EdgeList {
             .iter()
             .map(EdgePopulation::new)
             .collect::<Result<Vec<_>>>()?;
+        check_edge_placement(&populations, &types)?;
         Ok(Self { types, populations })
     }
 }
@@ -618,6 +858,40 @@ impl PopId {
 pub struct GlobalProperties {
     pub celsius: f64,
     pub v_init: f64,
+}
+
+/// The spike threshold used when a config does not set `run.spike_threshold`
+/// (W1.9): −15 mV.
+///
+/// A bundle stores one number and Arbor needs it to place a
+/// `threshold_detector`, so "the model or simulator chooses" (what the schema
+/// comment says) is not available at build time. The value is not a guess: every
+/// one of the 45 configs in the two upstream example sets that *does* set
+/// `run.spike_threshold` sets it to -15. A build that had to fall back says so,
+/// and `--spike-threshold` overrides it.
+pub const DEFAULT_SPIKE_THRESHOLD_MV: f64 = -15.0;
+
+/// Which statement set the spike threshold (W1.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThresholdSource {
+    /// `--spike-threshold`
+    Cli,
+    /// the config's `run.spike_threshold`
+    Config,
+    /// [`DEFAULT_SPIKE_THRESHOLD_MV`], because neither did
+    Default,
+}
+
+/// The spike threshold in effect for a build, and where it came from (W1.9).
+///
+/// `--spike-threshold` overrides the config; the config beats the default; the
+/// default only speaks when neither has an opinion, and then says so.
+pub fn spike_threshold(cli: Option<f64>, config: Option<f64>) -> (f64, ThresholdSource) {
+    match (cli, config) {
+        (Some(v), _) => (v, ThresholdSource::Cli),
+        (None, Some(v)) => (v, ThresholdSource::Config),
+        (None, None) => (DEFAULT_SPIKE_THRESHOLD_MV, ThresholdSource::Default),
+    }
 }
 
 #[derive(Debug)]
@@ -723,6 +997,28 @@ struct TrainGroup {
     sorted: bool,
 }
 
+/// The `module` values a SONATA spike input may name (W1.2).
+///
+/// `h5` is what the Allen examples actually ship, and it holds the same
+/// `/spikes/<population>/{node_ids,timestamps}` layout as `sonata`, so the two
+/// are read identically. Refusing `h5` over a name lost 14 corpus configs.
+pub const SPIKE_MODULES: [&str; 2] = ["sonata", "h5"];
+
+/// W1.2: is this spike-input module one whose layout cantata can read? The
+/// error lists the accepted values, because the corpus values that trip this
+/// (`ecephys_probe`, `csv`) cannot be guessed from `Unknown module`.
+fn check_spike_module(module: &str) -> Result<()> {
+    if SPIKE_MODULES.contains(&module) {
+        Ok(())
+    } else {
+        bail!(
+            "Spike input module {module:?} is not readable; readable modules are \
+             {SPIKE_MODULES:?} (both store /spikes/<population>/node_ids and \
+             /spikes/<population>/timestamps)."
+        )
+    }
+}
+
 /// Read all `input_type: "spikes"` entries of a simulation config.
 ///
 /// Keys are the `node_set` names of the inputs. SONATA per spec requires a
@@ -736,16 +1032,14 @@ struct TrainGroup {
 pub fn read_sonata_spikes(components: &Components, inputs: &raw::Inputs) -> Result<SonataSpikes> {
     let mut groups: Map<Box<str>, TrainGroup> = Map::new();
     let mut source_files = Vec::new();
-    for input in inputs.values() {
+    for (name, input) in inputs {
         if let raw::Input::Spikes {
             module,
             input_file,
             node_set,
         } = input
         {
-            if module != "sonata" {
-                bail!("Unknown module '{module}' for Input::Spikes");
-            }
+            check_spike_module(module).with_context(|| format!("Checking input {name:?}"))?;
             let node_set_name: Box<str> = match node_set {
                 raw::NodeSet::Name(name) => name.as_str().into(),
                 other => bail!("NodeSet on spikes must be a named reference, is {other:?}"),
@@ -950,6 +1244,17 @@ impl Simulation {
 
         event!(name: "Raw2SimDone", Level::INFO, "Instantiated simulation with {start} nodes.");
 
+        // W1.9: the threshold is a bundle field, so it has to exist. A config
+        // without one gets the documented default and is told about it; `build`
+        // resolves `--spike-threshold` over the top of this before it gets here.
+        let (spike_threshold, threshold_from) = spike_threshold(None, sim.run.spike_threshold);
+        if threshold_from == ThresholdSource::Default {
+            eprintln!(
+                "[NOTE] this config sets no run.spike_threshold: using the documented default \
+                 {DEFAULT_SPIKE_THRESHOLD_MV} mV. Override it with --spike-threshold."
+            );
+        }
+
         let mut res = Self {
             tfinal: sim.run.tstop,
             dt: sim.run.dt,
@@ -966,7 +1271,7 @@ impl Simulation {
             global_properties,
             components: sim.components.clone(),
             size: start,
-            spike_threshold: sim.run.spike_threshold.expect("No spike threshold?"),
+            spike_threshold,
         };
 
         res.read_reports(&sim.reports)?;
@@ -1229,65 +1534,59 @@ impl Simulation {
                         .get(edge_index)
                         .ok_or_else(edge_index_error)?;
 
-                    let delay = if let Some(ds) = edge_group.delay.as_ref() {
-                        ds[group_index as usize]
-                    } else if let Some(Attribute::Float(d)) = ty.attributes.get("delay") {
-                        *d as f32
-                    } else {
-                        bail!(
-                            "Edge {type_id} in population {} has no delay",
+                    // The two sources of a per-edge value: the group's dataset,
+                    // and the edge type's column standing in for the whole
+                    // population.
+                    let column = |name: &str| match ty.attributes.get(name) {
+                        Some(Attribute::Float(d)) => Some(*d as f32),
+                        _ => None,
+                    };
+                    let absent = |what: &str| {
+                        anyhow!(
+                            "Edge {type_id} in population {} has no {what}: edge group \
+                             {edge_group_id} carries no dataset for it and edge type {type_id} has \
+                             no column for it.",
                             edge_population.name
                         )
                     };
-
-                    let x = if let Some(ds) = edge_group.x.as_ref() {
-                        ds[group_index as usize]
-                    } else if let Some(Attribute::Float(d)) =
-                        ty.attributes.get("afferent_section_xcoords")
-                    {
-                        *d as f32
-                    } else {
-                        bail!(
-                            "Edge {type_id} in population {} has no x",
-                            edge_population.name
-                        )
+                    // A dataset must reach this edge's index.
+                    // `check_edge_placement` reports the usual cases once per
+                    // population at read time; this is the net that makes a short
+                    // dataset an error rather than a panic (A1).
+                    let at = |ds: &[f32], dataset: &str| -> Result<f32> {
+                        ds.get(group_index as usize).copied().ok_or_else(|| {
+                            anyhow!(
+                                "{dataset} of edge group {edge_group_id} in population {} has {} \
+                                 entries; edge {edge_index} needs index {group_index}",
+                                edge_population.name,
+                                ds.len()
+                            )
+                        })
                     };
 
-                    let y = if let Some(ds) = edge_group.y.as_ref() {
-                        ds[group_index as usize]
-                    } else if let Some(Attribute::Float(d)) =
-                        ty.attributes.get("afferent_section_ycoords")
-                    {
-                        *d as f32
-                    } else {
-                        bail!(
-                            "Edge {type_id} in population {} has no y",
-                            edge_population.name
-                        )
+                    let delay = match edge_group.delay.as_ref() {
+                        Some(ds) => at(ds, "delay")?,
+                        None => column("delay").ok_or_else(|| absent("delay"))?,
                     };
 
-                    let z = if let Some(ds) = edge_group.z.as_ref() {
-                        ds[group_index as usize]
-                    } else if let Some(Attribute::Float(d)) =
-                        ty.attributes.get("afferent_section_zcoords")
-                    {
-                        *d as f32
-                    } else {
-                        bail!(
-                            "Edge {type_id} in population {} has no z",
-                            edge_population.name
-                        )
+                    let x = match edge_group.x.as_ref() {
+                        Some(ds) => at(ds, "afferent_section_xcoords")?,
+                        None => column("afferent_section_xcoords").ok_or_else(|| absent("x"))?,
                     };
 
-                    let weight = if let Some(ds) = edge_group.weight.as_ref() {
-                        ds[group_index as usize]
-                    } else if let Some(Attribute::Float(d)) = ty.attributes.get("syn_weight") {
-                        *d as f32
-                    } else {
-                        bail!(
-                            "Edge {type_id} in population {} has no weight",
-                            edge_population.name
-                        )
+                    let y = match edge_group.y.as_ref() {
+                        Some(ds) => at(ds, "afferent_section_ycoords")?,
+                        None => column("afferent_section_ycoords").ok_or_else(|| absent("y"))?,
+                    };
+
+                    let z = match edge_group.z.as_ref() {
+                        Some(ds) => at(ds, "afferent_section_zcoords")?,
+                        None => column("afferent_section_zcoords").ok_or_else(|| absent("z"))?,
+                    };
+
+                    let weight = match edge_group.weight.as_ref() {
+                        Some(ds) => at(ds, "syn_weight")?,
+                        None => column("syn_weight").ok_or_else(|| absent("weight"))?,
                     };
 
                     let mech = if let Some(s) = ty.attributes.get("model_template") {
@@ -1361,12 +1660,12 @@ impl Simulation {
                 )
             })?
             .clone();
-        let ty = match node_type.model_type {
-            ModelType::Biophysical { .. } => KIND_CABLE,
-            ModelType::Single { .. } => todo!(),
-            ModelType::Point { .. } => KIND_LIF,
-            ModelType::Virtual { .. } => KIND_SOURCE,
-        };
+        let ty = node_type.model_type.cell_kind().with_context(|| {
+            format!(
+                "Cell kind of gid {gid}: node type {node_type_id} in population {}",
+                node_population.name
+            )
+        })?;
         Ok(ty)
     }
 
@@ -1475,5 +1774,467 @@ impl Simulation {
             position: (pos_x, pos_y, pos_z),
             rotation: (rot_x, rot_y, rot_z),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! ALPHA-DESIGN.md §5.3/§5.4 coverage for the WP1 fixes that are decisions
+    //! about already-parsed values: W1.2 (spike modules), W1.5 (model types),
+    //! W1.6 (type-table sentinels), W1.8 (edge placement), W1.9 (threshold).
+    //!
+    //! Each test's id is the work item it guards. Nothing here opens an HDF5
+    //! file: these functions see what the readers already produced, so the
+    //! fixtures are built in memory. The claims that need real datasets (a
+    //! float64 `delay` read as float32, a `/spikes/<pop>` group) belong to the
+    //! §5.3/§5.4 acceptance tests, which generate their files with h5py.
+
+    use super::*;
+    use std::io::Cursor;
+
+    // -- fixtures -------------------------------------------------------------
+
+    /// One row of a node types table, read the way the real file is read.
+    fn node_type(row: &str) -> NodeType {
+        let table = format!("node_type_id pop_name model_type model_template morphology\n{row}\n");
+        let mut rows = read_type_table::<NodeType, _>(
+            Cursor::new(table.as_bytes()),
+            Path::new("node_types.csv"),
+        )
+        .expect("the fixture table must read");
+        assert_eq!(rows.len(), 1);
+        rows.pop().unwrap()
+    }
+
+    fn edge_type(id: u32, columns: &[(&str, Attribute)]) -> EdgeType {
+        EdgeType {
+            type_id: id,
+            population: Some("local".into()),
+            attributes: columns
+                .iter()
+                .map(|(k, v)| ((*k).into(), v.clone()))
+                .collect(),
+            dynamics: Map::new(),
+        }
+    }
+
+    /// An edge group holding one dataset per name, each of its own length. The
+    /// names here are short; the messages under test use the SONATA dataset names.
+    fn edge_group(id: u32, columns: &[(&str, usize)]) -> EdgeGroup {
+        let column = |name: &str| {
+            columns
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, len)| (0..*len).map(|i| i as f32).collect::<Vec<f32>>())
+        };
+        EdgeGroup {
+            id,
+            x: column("xcoords"),
+            y: column("ycoords"),
+            z: column("zcoords"),
+            weight: column("syn_weight"),
+            delay: column("delay"),
+            dynamics: Map::new(),
+        }
+    }
+
+    /// An edge population of `edges` = (edge_type_id, edge_group_id,
+    /// edge_group_index) triples.
+    fn edge_population(
+        name: &str,
+        edges: &[(u32, u32, u32)],
+        groups: Vec<EdgeGroup>,
+    ) -> EdgePopulation {
+        let n = edges.len();
+        EdgePopulation {
+            size: n,
+            name: name.into(),
+            source_pop: "a".into(),
+            target_pop: "b".into(),
+            type_ids: edges.iter().map(|e| e.0).collect(),
+            group_ids: edges.iter().map(|e| e.1).collect(),
+            source_ids: (0..n as u32).collect(),
+            target_ids: (0..n as u32).collect(),
+            group_indices: edges.iter().map(|e| e.2).collect(),
+            groups,
+        }
+    }
+
+    fn everything(len: usize) -> EdgeGroup {
+        edge_group(
+            0,
+            &[
+                ("xcoords", len),
+                ("ycoords", len),
+                ("zcoords", len),
+                ("syn_weight", len),
+                ("delay", len),
+            ],
+        )
+    }
+
+    // -- W1.2: spike input modules --------------------------------------------
+
+    /// W1.2: `sonata` and `h5` are one reader, not two.
+    ///
+    /// 14 of the configs in the two upstream example sets that declare a spike
+    /// input call the module `h5`, and both names spell the identical layout
+    /// `/spikes/<population>/{node_ids,timestamps}`. Refusing the second name
+    /// lost those configs over a label.
+    #[test]
+    fn w1_2_sonata_and_h5_are_the_same_reader() {
+        assert_eq!(SPIKE_MODULES, ["sonata", "h5"]);
+        for module in SPIKE_MODULES {
+            check_spike_module(module).unwrap_or_else(|e| panic!("{module} must be read: {e}"));
+        }
+    }
+
+    /// W1.2: any other module is refused, and the error says what is allowed.
+    ///
+    /// `ecephys_probe` (10 corpus configs) is the case that matters: it is a
+    /// probe *report* layout, so guessing at it would be wrong even if the name
+    /// were accepted. Case and spacing are part of the name, so `"Sonata"` is
+    /// refused too rather than quietly normalised.
+    #[test]
+    fn w1_2_any_other_spike_module_is_refused_with_the_allowed_list() {
+        for module in ["ecephys_probe", "csv", "Sonata", "sonata ", ""] {
+            let err = check_spike_module(module)
+                .expect_err(&format!("{module:?} must not be read as spikes"));
+            let msg = err.to_string();
+            for ok in SPIKE_MODULES {
+                assert!(
+                    msg.contains(ok),
+                    "{module:?}: the message must list {ok}: {msg}"
+                );
+            }
+            assert!(
+                msg.contains("node_ids") || msg.contains("timestamps"),
+                "{module:?}: the message must say what the accepted modules store: {msg}"
+            );
+        }
+    }
+
+    // -- W1.5: model types ----------------------------------------------------
+
+    /// W1.5: each translated `model_type` becomes the cell kind cantata writes.
+    #[test]
+    fn w1_5_each_translated_type_becomes_its_cell_kind() {
+        let cases = [
+            (node_type("1 cells biophysical hh.oc m1.swc"), KIND_CABLE),
+            (
+                node_type("2 cells point_neuron expneuron.neuron NONE"),
+                KIND_LIF,
+            ),
+            (node_type("3 cells virtual NONE NONE"), KIND_SOURCE),
+        ];
+        for (node, kind) in cases {
+            let tag = node.model_type.tag();
+            assert_eq!(node.model_type.cell_kind().unwrap(), kind, "{tag} drifted");
+        }
+    }
+
+    /// W1.5: `single_compartment` is an error, not a panic.
+    ///
+    /// It was `todo!()`, so one such row killed the build of an otherwise
+    /// translatable network with a message about an unimplemented file and line.
+    /// It stays outside the alpha (§5.10) but now says what is missing, and the
+    /// error lists the types that *are* translated.
+    #[test]
+    fn w1_5_single_compartment_is_a_typed_error_and_not_a_panic() {
+        let node = node_type("4 cells single_compartment hh_sc.oc m2.swc");
+        assert_eq!(node.model_type.tag(), "single_compartment");
+        let err = node
+            .model_type
+            .cell_kind()
+            .expect_err("single_compartment is not translated");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("single_compartment"),
+            "must name the type: {msg}"
+        );
+        for ok in TRANSLATED_MODEL_TYPES {
+            assert!(msg.contains(ok), "must list {ok}: {msg}");
+        }
+    }
+
+    /// W1.5: the tag out is the spelling a config uses, including for the alias.
+    ///
+    /// `point_process` is accepted as an alias of `point_neuron`; the tag it
+    /// reports is the canonical one, which is what the error messages and the
+    /// bundle quote.
+    #[test]
+    fn w1_5_the_alias_keeps_the_canonical_tag() {
+        let node = node_type("5 cells point_process expneuron.neuron NONE");
+        assert_eq!(node.model_type.tag(), "point_neuron");
+        assert_eq!(node.model_type.cell_kind().unwrap(), KIND_LIF);
+    }
+
+    /// W1.5/W1.3: a row that will not deserialize names the file and the row.
+    ///
+    /// `population` (BMTK's rate-based cells) is the corpus case: the table was
+    /// collected into one `Result`, so `unknown variant population` arrived with
+    /// no row number and read as "this file is broken" instead of "row 7 of it".
+    #[test]
+    fn w1_5_an_unreadable_row_names_the_file_and_the_row() {
+        let table = "node_type_id pop_name model_type model_template morphology\n\
+                     1 cells biophysical hh.oc m1.swc\n\
+                     2 cells population NONE NONE\n";
+        let err = read_type_table::<NodeType, _>(
+            Cursor::new(table.as_bytes()),
+            Path::new("a/node_types.csv"),
+        )
+        .expect_err("an unknown model_type must not be skipped");
+        let msg = err.to_string();
+        assert!(msg.contains("data row 2"), "must count data rows: {msg}");
+        assert!(msg.contains("node_types.csv"), "must name the file: {msg}");
+        assert!(
+            msg.contains("population"),
+            "must quote the bad value: {msg}"
+        );
+    }
+
+    /// W1.5: a well-formed table reads, and its extra columns survive.
+    #[test]
+    fn w1_5_a_good_table_reads_and_keeps_its_columns() {
+        let table = "node_type_id pop_name model_type model_template morphology\n\
+                     1 cells biophysical hh.oc m1.swc\n\
+                     2 cells virtual NONE NONE\n";
+        let rows = read_type_table::<NodeType, _>(
+            Cursor::new(table.as_bytes()),
+            Path::new("node_types.csv"),
+        )
+        .expect("two good rows must read");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].type_id, 1);
+        assert_eq!(rows[0].population.as_deref(), Some("cells"));
+        assert_eq!(rows[1].model_type.tag(), "virtual");
+    }
+
+    // -- W1.6: sentinel type-table values -------------------------------------
+
+    /// W1.6: every spelling of "no value" in circulation is one.
+    ///
+    /// `NULL` and `NONE` both appear in Allen's `cortex_node_types.csv`, and only
+    /// the literal `NULL` was dropped, so `NONE` went on to become a resource
+    /// lookup — `Couldn't find required resource NONE`, which reads as a missing
+    /// file. A value that merely *starts* with a sentinel is a real value, and so
+    /// is a numeric 0: dropping that would silently zero a parameter.
+    #[test]
+    fn w1_6_every_spelling_of_a_sentinel_is_a_sentinel() {
+        for value in [
+            "NULL", "NONE", "null", "none", "Null", "  NULL  ", "", "   ",
+        ] {
+            assert!(
+                is_sentinel(&Attribute::String(value.into())),
+                "{value:?} must be a sentinel"
+            );
+        }
+        for value in ["nullify", "NULL_VALUE", "none.swc", "0", "m1.swc"] {
+            assert!(
+                !is_sentinel(&Attribute::String(value.into())),
+                "{value:?} is a real value"
+            );
+        }
+        assert!(
+            !is_sentinel(&Attribute::Float(0.0)),
+            "a numeric 0 is a value"
+        );
+    }
+
+    /// W1.6: dropping sentinels counts per column and keeps everything else.
+    ///
+    /// The count is the data behind the warning, which prints one line per column
+    /// rather than one per row: a sentinel is a property of the column, and 500
+    /// identical warnings teach nothing about the 501st row.
+    #[test]
+    fn w1_6_sentinels_are_dropped_and_counted_per_column() {
+        let mut dropped: Map<Box<str>, usize> = Map::new();
+        for id in 1..=3 {
+            let mut node = node_type(&format!("{id} cells biophysical hh.oc NONE"));
+            node.clean_up(&mut dropped);
+            assert!(
+                !node.attributes().contains_key("morphology"),
+                "the sentinel of row {id} must be gone"
+            );
+        }
+        let good = node_type("4 cells biophysical hh.oc m4.swc");
+        assert!(good.attributes().contains_key("morphology"));
+
+        assert_eq!(dropped.len(), 1, "one column carried sentinels");
+        assert_eq!(dropped["morphology"], 3, "the count is the row count");
+    }
+
+    /// W1.6: a real value in the same row survives the sweep.
+    #[test]
+    fn w1_6_clean_up_keeps_the_values_that_are_not_sentinels() {
+        let mut node = node_type("7 cells biophysical hh.oc m7.swc");
+        let mut dropped: Map<Box<str>, usize> = Map::new();
+        node.clean_up(&mut dropped);
+        assert!(
+            matches!(
+                node.attributes().get("morphology"),
+                Some(Attribute::String(s)) if s == "m7.swc"
+            ),
+            "a real morphology must survive: {:?}",
+            node.attributes()
+        );
+        assert!(
+            dropped.is_empty(),
+            "nothing was dropped, so nothing is reported"
+        );
+    }
+
+    // -- W1.8: edge placement -------------------------------------------------
+
+    /// W1.8: a group that carries everything is not reported.
+    #[test]
+    fn w1_8_a_complete_group_reports_nothing_missing() {
+        let ty = edge_type(0, &[]);
+        let group = everything(3);
+        assert!(missing_edge_values(Some(&group), &ty, 2).is_empty());
+    }
+
+    /// W1.8: missing coordinates are one deficit naming the datasets that are
+    /// absent, not three lines about one edge.
+    ///
+    /// A synapse position needs all three coordinates, so the three are collected
+    /// into one deficit — and one that lists only what is missing.
+    #[test]
+    fn w1_8_missing_coordinates_are_one_deficit_naming_the_absent_columns() {
+        let ty = edge_type(0, &[]);
+        let group = edge_group(0, &[("xcoords", 2), ("syn_weight", 2), ("delay", 2)]);
+        let missing = missing_edge_values(Some(&group), &ty, 1);
+        assert_eq!(missing.len(), 1, "one deficit: {missing:?}");
+        let (what, why) = &missing[0];
+        assert_eq!(*what, "synapse position");
+        assert!(why.contains("afferent_section_ycoords"), "{why}");
+        assert!(why.contains("afferent_section_zcoords"), "{why}");
+        assert!(
+            !why.contains("afferent_section_xcoords"),
+            "xcoords is present, so it must not be listed: {why}"
+        );
+    }
+
+    /// W1.8: an edge-type column stands in for an absent group dataset, but a
+    /// column of sentinels does not.
+    ///
+    /// The column is how SONATA says "one value for this edge type"; a column
+    /// full of `NULL` (W1.6) says nothing, and counting it as a value would put
+    /// the synapse at an address made of text.
+    #[test]
+    fn w1_8_a_type_column_stands_in_and_a_sentinel_column_does_not() {
+        let group = edge_group(
+            0,
+            &[("xcoords", 2), ("ycoords", 2), ("zcoords", 2), ("delay", 2)],
+        );
+        let with_column = edge_type(0, &[("syn_weight", Attribute::Float(0.4))]);
+        assert!(missing_edge_values(Some(&group), &with_column, 1).is_empty());
+
+        let sentinel_column = edge_type(1, &[("syn_weight", Attribute::String("NONE".into()))]);
+        let missing = missing_edge_values(Some(&group), &sentinel_column, 1);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].0, "synaptic weight");
+        assert!(missing[0].1.contains("edge types file"), "{}", missing[0].1);
+    }
+
+    /// W1.8: a dataset that runs out names the index it runs out at.
+    ///
+    /// This is the difference between "the group has 2 rows but the population
+    /// indexes 5" and the old bare index panic.
+    #[test]
+    fn w1_8_a_dataset_that_runs_out_names_the_index() {
+        let ty = edge_type(0, &[]);
+        // Every dataset is present, and each is shorter than the largest
+        // edge_group_index the population's edges reach.
+        let group = everything(2);
+        let missing = missing_edge_values(Some(&group), &ty, 5);
+        let delay = missing
+            .iter()
+            .find(|(what, _)| *what == "conduction delay")
+            .unwrap_or_else(|| panic!("a too-short delay must be reported: {missing:?}"));
+        assert!(delay.1.contains("2 entries"), "{}", delay.1);
+        assert!(delay.1.contains("index 5"), "{}", delay.1);
+    }
+
+    /// W1.8: the report is once per population, counts the edges, and says how to
+    /// fix it.
+    ///
+    /// The deficit itself is fatal: without position, weight and delay cantata
+    /// would build a network whose connections sit elsewhere than the model puts
+    /// them, or are absent. What changed is the granularity — the message used to
+    /// come from the first offending edge inside `reify_edges`, so a population
+    /// missing a whole column read as one bad edge.
+    #[test]
+    fn w1_8_the_report_is_once_per_population_and_counts_the_edges() {
+        let ty = edge_type(0, &[]);
+        let broken = edge_population(
+            "thin",
+            &[(0, 0, 0), (0, 0, 1), (0, 0, 2)],
+            vec![edge_group(0, &[("syn_weight", 3), ("delay", 3)])],
+        );
+        let also_broken = edge_population("absent_group", &[(0, 7, 0)], vec![everything(1)]);
+        let err = check_edge_placement(&[broken, also_broken], &[ty])
+            .expect_err("neither population can place its synapses");
+        let msg = err.to_string();
+        assert_eq!(
+            msg.matches("\nedge population ").count(),
+            2,
+            "one report per population, not per edge:\n{msg}"
+        );
+        assert!(msg.contains("thin"), "{msg}");
+        assert!(msg.contains("absent_group"), "{msg}");
+        assert!(msg.contains("for 3 edges"), "must count the edges:\n{msg}");
+        assert!(
+            msg.contains("no edge group 7"),
+            "a dangling group id must be named:\n{msg}"
+        );
+        assert!(
+            msg.contains("edge types file") && msg.contains("/edges/"),
+            "must say where the values can go:\n{msg}"
+        );
+    }
+
+    /// W1.8: a population that can place its synapses is silent.
+    #[test]
+    fn w1_8_a_translatable_population_is_silent() {
+        let ty = edge_type(0, &[]);
+        let pop = edge_population("local", &[(0, 0, 0), (0, 0, 1)], vec![everything(2)]);
+        check_edge_placement(&[pop], &[ty]).expect("a complete population must build");
+    }
+
+    // -- W1.9: spike threshold ------------------------------------------------
+
+    /// W1.9: the command line wins, then the config, then the documented default.
+    ///
+    /// The bundle stores one concrete number because Arbor needs it to place a
+    /// `threshold_detector`, so "the simulator chooses" is not available at build
+    /// time; the fallback is therefore explicit, attributed, and overridable.
+    #[test]
+    fn w1_9_the_command_line_wins_then_the_config_then_the_default() {
+        use ThresholdSource::*;
+        let cases = [
+            (Some(-20.0), Some(-15.0), -20.0, Cli),
+            (Some(-40.0), None, -40.0, Cli),
+            (None, Some(-33.5), -33.5, Config),
+            (None, None, DEFAULT_SPIKE_THRESHOLD_MV, Default),
+        ];
+        for (cli, config, want, from) in cases {
+            let (got, got_from) = spike_threshold(cli, config);
+            assert_eq!(
+                (got, got_from),
+                (want, from),
+                "cli={cli:?} config={config:?}"
+            );
+        }
+    }
+
+    /// W1.9: the default is the corpus value, not an invented one.
+    ///
+    /// Every one of the 45 configs in the two upstream example sets that *does*
+    /// set `run.spike_threshold` sets -15 mV; the 20 that omit it inherit Arbor's
+    /// own documented default.
+    #[test]
+    fn w1_9_the_default_is_the_corpus_value() {
+        assert_eq!(DEFAULT_SPIKE_THRESHOLD_MV, -15.0);
     }
 }

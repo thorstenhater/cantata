@@ -43,6 +43,16 @@ enum Cmd {
         /// spike set. Add one later with `cantata spikes`.
         #[arg(long)]
         no_spikes: bool,
+        #[arg(
+            long,
+            value_name = "mV",
+            help = format!(
+                "Spike-detection threshold in mV, overriding the config's run.spike_threshold. \
+                 Without either, the build uses the documented default of {} mV and says so.",
+                sim::DEFAULT_SPIKE_THRESHOLD_MV
+            )
+        )]
+        spike_threshold: Option<f64>,
     },
     /// Export the spike inputs of a config into an existing bundle as a named
     /// spike set. Reads no model data, so this is the cheap step of a sweep.
@@ -66,6 +76,10 @@ enum Cmd {
         to: Option<String>,
         #[arg(short, long, default_value_t=DEFAULT_CHUNK_SIZE)]
         chunk_size: usize,
+        /// Spike-detection threshold in mV for the build this runs; see
+        /// `build --spike-threshold`.
+        #[arg(long, value_name = "mV")]
+        spike_threshold: Option<f64>,
     },
 }
 
@@ -154,10 +168,31 @@ fn apply_input_overrides(
     Ok(())
 }
 
-fn build(from: &str, to: &str, chunk_size: usize, no_spikes: bool) -> Result<()> {
+fn build(
+    from: &str,
+    to: &str,
+    chunk_size: usize,
+    no_spikes: bool,
+    spike_threshold: Option<f64>,
+) -> Result<()> {
     span!(Level::INFO, "Building {from} -> {to}");
-    let raw =
+    let mut raw =
         raw::Simulation::from_file(from).with_context(|| format!("Parsing simulation {from}"))?;
+
+    // an explicit `--spike-threshold` overrides the config's if neither exists
+    // Simulation::new applies the documented default.
+    let (threshold, threshold_from) =
+        sim::spike_threshold(spike_threshold, raw.run.spike_threshold);
+    if threshold_from == sim::ThresholdSource::Cli {
+        event!(name: "Threshold", Level::INFO,
+        "spike threshold = {threshold} mV from --spike-threshold{}",
+        match raw.run.spike_threshold {
+            Some(v) => format!(", overriding the config's {v} mV"),
+            None => " (the config sets none)".to_string(),
+        });
+        raw.run.spike_threshold = Some(threshold);
+    }
+
     let sim = Simulation::new(&raw).with_context(|| format!("Extracting simulation {from}"))?;
 
     // Create all required directories
@@ -342,7 +377,8 @@ fn main() -> Result<()> {
             to,
             chunk_size,
             no_spikes,
-        } => build(&from, &to, chunk_size, no_spikes),
+            spike_threshold,
+        } => build(&from, &to, chunk_size, no_spikes, spike_threshold),
         Cmd::Spikes {
             from,
             bundle,
@@ -353,6 +389,7 @@ fn main() -> Result<()> {
             from,
             to,
             chunk_size,
+            spike_threshold,
         } => {
             let to = if let Some(to) = to {
                 to.to_string()
@@ -361,7 +398,7 @@ fn main() -> Result<()> {
                 to.set_extension("sim");
                 to.file_name().and_then(|s| s.to_str()).unwrap().to_string()
             };
-            build(&from, &to, chunk_size, false)?;
+            build(&from, &to, chunk_size, false, spike_threshold)?;
             let _ = std::process::Command::new("python3")
                 .current_dir(to)
                 .arg("main.py")

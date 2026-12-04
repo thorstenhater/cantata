@@ -497,6 +497,49 @@ def check_spike_set_binding(name, entry, n_cells, chunk_size):
         )
 
 
+# Arbor refuses to build a simulation whose shortest connection delay is less
+# than twice the timestep. ALPHA-DESIGN.md W1.10 records the four probes: delay
+# 0.1 at dt 0.1 fails, 0.2 at dt 0.1 builds, 0.1 at dt 0.05 builds, 0.02 at dt 0.1
+# fails. SONATA owns the delay, so a value below the floor is raised to it and
+# reported, never dropped (W1.10).
+DELAY_FLOOR_FACTOR = 2
+
+
+def delay_floor(dt):
+    """The shortest delay Arbor will accept at timestep `dt` (W1.10)."""
+    return DELAY_FLOOR_FACTOR * dt
+
+
+def clamp_delay(delay, dt):
+    """The delay to build one connection with, and whether the floor raised it.
+
+    The previous clamp was `max(d, dt)`, which lands exactly on the value Arbor
+    rejects: at `d == dt` the shortest delay is one timestep and Arbor wants two,
+    so a bundle with any delay at or below dt failed to build at all.
+    """
+    floor = delay_floor(dt)
+    if delay >= floor:
+        return delay, False
+    return floor, True
+
+
+def delay_clamp_note(clamped, total, dt):
+    """The one line a run says about raised delays, or `None` if none moved.
+
+    Once per run rather than per connection: delays below `2*dt` are a property
+    of the SONATA file, and a line per edge would bury the only number that
+    matters, which is how many of them moved.
+    """
+    if not clamped:
+        return None
+    floor = delay_floor(dt)
+    return (
+        f"[NOTE] {clamped} of {total} connections have a delay below 2*dt = {floor} ms at "
+        f"dt = {dt} ms; each was raised to {floor} ms. Shorten dt, or fix the SONATA delays, to "
+        "keep the model's own timing."
+    )
+
+
 def default_threads():
     """Threads per rank, Arbor's own answer: arbenv takes ARBENV_NUM_THREADS and
     falls back to the cores it can detect. Hardcoding a core count made the
@@ -706,6 +749,12 @@ class recipe(A.recipe):
         self.spikes_total = 0  # spikes decoded from the set
         self.spike_chunks = 0  # spike chunk files decoded
         self.silent_sources = 0  # source cells with an empty schedule
+        # Connections whose SONATA delay is below 2*dt, and how many connections
+        # were built at all -- the denominator of the W1.10 note. Decor building
+        # runs on several threads, so both move under a lock.
+        self.delay_clamped = 0
+        self.delay_edges = 0
+        self._delay_lock = threading.Lock()
         self._spike_lock = threading.Lock()
 
         # convert raw data into things we handle
@@ -927,10 +976,19 @@ class recipe(A.recipe):
         if gid not in chunk.gid_to_inc:
             return []
         pol = A.selection_policy.round_robin
-        return [
-            A.raw_connection((src, 0), (f"syn-{tgt}", pol), w, max(d, self.dt) * U.ms)
-            for src, lbl, tgt, w, d in chunk.gid_to_inc[gid]
-        ]
+        incoming = chunk.gid_to_inc[gid]
+        conns = []
+        clamped = 0
+        for src, _lbl, tgt, w, d in incoming:
+            # The SONATA delay wins unless Arbor would refuse it (W1.10); the old
+            # clamp to one timestep was the floor that fails, not the one that builds.
+            d, raised = clamp_delay(d, self.dt)
+            clamped += raised
+            conns.append(A.raw_connection((src, 0), (f"syn-{tgt}", pol), w, d * U.ms))
+        with self._delay_lock:
+            self.delay_edges += len(conns)
+            self.delay_clamped += clamped
+        return conns
 
     def make_lif_cell(self, gid):
         cell = A.lif_cell("src-0", "syn-0")
@@ -1038,6 +1096,13 @@ barrier()
 
 sim = A.simulation(rec, context=ctx, domains=ddc)
 timing.toc("build/simulation")
+
+# The recipe is built by now, so the delay tally is complete. Rank 0 says it once
+# (W1.10): a silent delay change on a third of the network is exactly the kind of
+# translation loss the run has to admit to.
+note = delay_clamp_note(rec.delay_clamped, rec.delay_edges, rec.dt)
+if note and rank == 0:
+    print(note)
 
 barrier()
 timing.tic("build/sampling")
