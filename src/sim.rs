@@ -957,13 +957,160 @@ pub struct ReportInfo {
     pub module: String,
 }
 
+/// The probe a report asks for, looked up by the name the config spells.
+///
+/// SONATA asks for a mechanism variable and Arbor for a probe kind, and the two
+/// vocabularies disagree: the membrane voltage is `v` in the mechanism and `V_m` in a
+/// `multimeter_report`. Inferring the kind from the last letter — which is what this
+/// replaces — got `cai` right by accident and made a guess of everything else, including
+/// `i_membrane`, which is a current. So the table below is the ruling: a name outside it
+/// is refused rather than skipped, because a probe of the wrong quantity reports a number
+/// under the wrong label and a silently missing probe is worse (gate A2).
+///
+/// A concentration probe carries the SONATA spelling rather than the ion it names: the
+/// spelling is what names the report's output file — `cai` and `cao` must not share one —
+/// while the ion (`ca`) is what Arbor's mechanism is asked for, which the runner looks up
+/// in `INT_CONC_IONS` and `EXT_CONC_IONS`. `tests/test_runner.py` fails if the two tables
+/// drift.
+///
+/// `module` is consulted for one thing: an `extracellular` report asks for the field
+/// *outside* the cell, and `v` there is not the membrane voltage but the extracellular
+/// potential wearing the same name. Looking it up by variable name alone would translate it
+/// into a probe of the wrong quantity, so the whole module is refused — cantata has no
+/// extracellular probe to translate it into, whatever variable it carries.
+fn parse_probe(variable_name: &str, module: &str, sections: &[String]) -> Result<Probe> {
+    if module.eq_ignore_ascii_case("extracellular") {
+        bail!(
+            "module \"extracellular\" reports the field outside the cell, which is not a \
+             quantity cantata can probe a cell for — under this module `v` is the \
+             extracellular potential, not the membrane voltage. No variable is translated \
+             under this module. Drop the report, or set \"enabled\": false on it to say that \
+             it is deliberately not part of this run.",
+        );
+    }
+    if matches!(variable_name, "v" | "V_m") {
+        // No `sections` means no compartment to sample, which the voltage survives as a
+        // whole-cell probe. `check_probe_matches_cells` is what makes that legal: it holds
+        // the report to the cells that have no compartments to name.
+        return Ok(if sections.is_empty() {
+            Probe::Lif
+        } else {
+            Probe::CableVoltage(sections.to_vec())
+        });
+    }
+    let side = match variable_name {
+        "cai" | "nai" | "ki" => "internal",
+        "cao" | "nao" | "ko" => "external",
+        other => bail!(
+            "{other:?} is not a quantity cantata can probe. Translated report variables \
+             are \"v\" and \"V_m\" (membrane voltage), \"cai\", \"nai\" and \"ki\" \
+             (internal ion concentration), and \"cao\", \"nao\" and \"ko\" (external \
+             ion concentration). Drop the report, or set \"enabled\": false on it to say \
+             that it is deliberately not part of this run.",
+        ),
+    };
+    if sections.is_empty() {
+        bail!(
+            "Asks for {variable_name:?}, the {side} ion concentration, with no `sections` \
+             to sample it in. A concentration lives in a compartment, so name one (for \
+             example \"sections\": [\"soma\"]).",
+        );
+    }
+    let name = variable_name.to_string();
+    Ok(if side == "internal" {
+        Probe::CableIntConc(name, sections.to_vec())
+    } else {
+        Probe::CableExtConc(name, sections.to_vec())
+    })
+}
+
 #[derive(Debug, Clone)]
 pub enum Probe {
     CableVoltage(Vec<String>),
     CableIntConc(String, Vec<String>),
     CableExtConc(String, Vec<String>),
-    CableState(String, Vec<String>),
+    /// The whole cell, which is what a report with no `sections` asks for. The wire
+    /// carries no location for it (`gen.rs` writes `None`), and that is only safe because
+    /// `check_probe_matches_cells` keeps this variant away from cable cells, where a
+    /// missing location has no reading.
     Lif,
+}
+
+/// The words a user needs for a cell kind, in the same order the kinds are numbered.
+fn kind_words(kind: u32) -> &'static str {
+    match kind {
+        KIND_CABLE => "a cable cell",
+        KIND_LIF => "a LIF cell",
+        KIND_SOURCE => "a spike source",
+        _ => "a cell of a kind cantata did not write",
+    }
+}
+
+/// A probe must be able to sample the cells it lands on (W1.7).
+///
+/// The runner picks its locset from the *cell kind*, not from the probe, so a mismatch is
+/// invisible here and a wrong number there: a whole-cell probe on a cable cell interpolated
+/// a location of `None` into `(region "None")`, and a section list on a LIF cell was dropped
+/// on the floor while the report went out as if it had been sampled. A spike source has no
+/// state to sample at all. So the probe's shape decides the kind every cell it covers must
+/// have: `Probe::Lif` wants the compartment-less kind, anything that names sections wants
+/// cable cells.
+///
+/// `cells` is `(gid, cell kind, population name)` per covered cell. The offenders are
+/// aggregated per population, and each kind present gets its own way out, because the fix
+/// for a cable cell (name the sections) is the opposite of the fix for a LIF cell (drop
+/// them).
+fn check_probe_matches_cells(probe: &Probe, cells: &[(u32, u32, &str)]) -> Result<()> {
+    let whole_cell = matches!(probe, Probe::Lif);
+    // (population, kind) -> how many of the report's cells it accounts for, plus one gid
+    // as an example the user can go and look at.
+    let mut offenders: Map<(&str, u32), (usize, u32)> = Map::new();
+    for (gid, kind, population) in cells {
+        if *kind != if whole_cell { KIND_LIF } else { KIND_CABLE } {
+            let entry = offenders.entry((population, *kind)).or_insert((0, *gid));
+            entry.0 += 1;
+        }
+    }
+    if offenders.is_empty() {
+        return Ok(());
+    }
+    let asked = if whole_cell {
+        "names no `sections`, so it samples the whole cell — a quantity only a cell with no \
+         compartments has"
+    } else {
+        "names `sections` to sample, which only a cable cell has compartments for"
+    };
+    let mut report = String::new();
+    let mut hints = String::new();
+    let mut bad = 0usize;
+    for ((population, kind), (count, gid)) in &offenders {
+        bad += count;
+        report.push_str(&format!(
+            "\n  population {population:?}: {count} of its cells are {}, e.g. gid {gid}",
+            kind_words(*kind)
+        ));
+        let hint = match *kind {
+            KIND_CABLE => {
+                "  to sample a cable cell, say which compartments: \"sections\": [\"soma\"]"
+            }
+            KIND_LIF => {
+                "  a LIF cell has no compartments: drop \"sections\" to probe it as a whole"
+            }
+            _ => {
+                "  a spike source records spikes and has no state to probe: leave it out of \
+                  the report's `cells`"
+            }
+        };
+        if !hints.contains(hint) {
+            hints.push_str(hint);
+            hints.push('\n');
+        }
+    }
+    bail!(
+        "{asked}, but {bad} of the {} cells it covers cannot be probed that way:{report}\n\
+         {hints}Or narrow `cells` to the populations that fit the report as written.",
+        cells.len(),
+    );
 }
 
 #[allow(non_snake_case)]
@@ -1297,24 +1444,15 @@ impl Simulation {
             if !*enabled {
                 continue;
             }
-            let probe = if !sections.is_empty() {
-                let sections = sections.clone();
-                if variable_name == "v" {
-                    Probe::CableVoltage(sections)
-                } else if variable_name.ends_with('i') {
-                    eprintln!("Interpreting {variable_name} as internal ion concentration.");
-                    Probe::CableIntConc(variable_name.clone(), sections)
-                } else if variable_name.ends_with('o') {
-                    eprintln!("Interpreting {variable_name} as external ion concentration.");
-                    Probe::CableExtConc(variable_name.clone(), sections)
-                } else {
-                    Probe::CableState(variable_name.clone(), sections)
-                }
-            } else if variable_name == "v" {
-                Probe::Lif
-            } else {
-                bail!("No clue how to probe {variable_name} on LIF cells.");
-            };
+            let context = format!("Checking report {name:?} (module {module:?})");
+            let probe =
+                parse_probe(variable_name, module, sections).with_context(|| context.clone())?;
+            let gids = self.resolve_nodeset(cells)?;
+            // A probe has to be able to sample the cells it is attached to. The runner
+            // builds its locset from the cell kind and not from the probe, so a mismatch
+            // here is a location that does not exist or a section list quietly ignored.
+            let covered = self.covered_kinds(&gids).with_context(|| context.clone())?;
+            check_probe_matches_cells(&probe, &covered).with_context(|| context)?;
             // The runner addresses probes by (gid, tag), the tag being this
             // index into the table, so a report's schedule travels with it.
             let index = self.report_table.len();
@@ -1327,7 +1465,6 @@ impl Simulation {
                 variable_name: variable_name.clone(),
                 module: module.clone(),
             });
-            let gids = self.resolve_nodeset(cells)?;
             for gid in gids {
                 self.reports
                     .entry(gid)
@@ -1336,6 +1473,27 @@ impl Simulation {
             }
         }
         Ok(())
+    }
+
+    /// The cell kind and population name of every gid a report covers, as
+    /// `check_probe_matches_cells` wants them.
+    fn covered_kinds(&self, gids: &[u32]) -> Result<Vec<(u32, u32, &str)>> {
+        gids.iter()
+            .map(|gid| {
+                let kind = self.node_type(*gid as usize)?;
+                let (pop_index, _) = self
+                    .gid_to_node_population
+                    .get(*gid as usize)
+                    .ok_or_else(|| anyhow!("Unknown gid {gid}"))?;
+                let PopId {
+                    list_index,
+                    pop_index: pop,
+                    ..
+                } = self.node_populations[*pop_index];
+                let population: &str = &self.node_lists[list_index].populations[pop].name;
+                Ok((*gid, kind, population))
+            })
+            .collect()
     }
 
     fn read_iclamps(&mut self, inputs: &Map<String, raw::Input>) -> Result<()> {
@@ -1781,7 +1939,8 @@ impl Simulation {
 mod tests {
     //! ALPHA-DESIGN.md §5.3/§5.4 coverage for the WP1 fixes that are decisions
     //! about already-parsed values: W1.2 (spike modules), W1.5 (model types),
-    //! W1.6 (type-table sentinels), W1.8 (edge placement), W1.9 (threshold).
+    //! W1.6 (type-table sentinels), W1.7 (report probe kinds), W1.8 (edge
+    //! placement), W1.9 (threshold).
     //!
     //! Each test's id is the work item it guards. Nothing here opens an HDF5
     //! file: these functions see what the readers already produced, so the
@@ -2236,5 +2395,236 @@ mod tests {
     #[test]
     fn w1_9_the_default_is_the_corpus_value() {
         assert_eq!(DEFAULT_SPIKE_THRESHOLD_MV, -15.0);
+    }
+
+    // -- W1.7: a report variable names its probe, or the build refuses --------------
+
+    /// A section list, as `raw::Report` hands it over.
+    fn secs(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    /// The probe one report decides to, with the corpus' own module name. The report key
+    /// and module reach a user through the context the caller adds, not this message.
+    fn probe_for(variable: &str, sections: &[&str]) -> Result<Probe> {
+        parse_probe(variable, "membrane_report", &secs(sections))
+    }
+
+    /// The same, with the module spelled out — for the one module the lookup consults.
+    fn probe_in(module: &str, variable: &str, sections: &[&str]) -> Result<Probe> {
+        parse_probe(variable, module, &secs(sections))
+    }
+
+    /// What a probe samples, as one comparable string. Matching every variant is the
+    /// point: a new kind of probe has to be accounted for here too.
+    fn probe_shape(probe: &Probe) -> String {
+        match probe {
+            Probe::CableVoltage(ls) => format!("voltage:{}", ls.join("+")),
+            Probe::CableIntConc(variable, ls) => format!("internal[{variable}]:{}", ls.join("+")),
+            Probe::CableExtConc(variable, ls) => format!("external[{variable}]:{}", ls.join("+")),
+            Probe::Lif => "voltage:whole-cell".to_string(),
+        }
+    }
+
+    /// W1.7: `v` and `V_m` are one quantity in two vocabularies. 17 of the corpus' 71
+    /// named report entries spell `V_m`, and each one used to reach the runner as a
+    /// `CableState` — which the runner printed `[UNSUPPORTED]` over and then skipped, so
+    /// those reports wrote nothing at all.
+    #[test]
+    fn w1_7_v_and_v_m_are_both_the_membrane_voltage() {
+        for spelling in ["v", "V_m"] {
+            let probe = probe_for(spelling, &["soma"]).expect("both spellings translate");
+            assert_eq!(
+                probe_shape(&probe),
+                "voltage:soma",
+                "{spelling} must probe the membrane voltage"
+            );
+            assert_eq!(
+                probe_shape(&probe_for(spelling, &["apic_0", "apic_1"]).unwrap()),
+                "voltage:apic_0+apic_1",
+                "{spelling} must keep every section the report names"
+            );
+        }
+    }
+
+    /// W1.7: the six ion names, and the side each one means. `cai` was the only case the
+    /// old suffix rule got right, and it got it by accident. The SONATA spelling travels
+    /// to the runner — `cai` and `cao` must not share an output file — where the ion is
+    /// looked up for Arbor.
+    #[test]
+    fn w1_7_the_named_ions_are_concentration_probes_per_side() {
+        for (spelling, shape) in [
+            ("cai", "internal[cai]:soma"),
+            ("nai", "internal[nai]:soma"),
+            ("ki", "internal[ki]:soma"),
+            ("cao", "external[cao]:soma"),
+            ("nao", "external[nao]:soma"),
+            ("ko", "external[ko]:soma"),
+        ] {
+            let probe = probe_for(spelling, &["soma"]).expect("every named ion translates");
+            assert_eq!(
+                probe_shape(&probe),
+                shape,
+                "{spelling} means the wrong thing"
+            );
+        }
+    }
+
+    /// W1.7: a concentration lives in a compartment, so it needs a section list to say
+    /// which one. Voltage survives the omission as a whole-cell probe.
+    #[test]
+    fn w1_7_a_concentration_with_no_sections_names_the_missing_key() {
+        let msg = probe_for("cai", &[])
+            .expect_err("no sections, no concentration probe")
+            .to_string();
+        assert!(msg.contains("sections"), "{msg}");
+        assert!(msg.contains("internal"), "{msg} must say which side");
+        assert!(msg.contains("cai"), "{msg} must name the variable");
+        assert_eq!(
+            probe_shape(&probe_for("V_m", &[]).expect("voltage needs no section list")),
+            "voltage:whole-cell"
+        );
+    }
+
+    /// W1.7: anything else is refused with the allowed list and the way out. The refused
+    /// set is the corpus' own leftovers — `i_membrane`, `vext`, `e_extracellular`, `m`,
+    /// `tau1`, `tau_FDR`, 13 report entries — none of which is a quantity cantata can
+    /// probe yet, and all of which used to be dropped after one line on stderr.
+    #[test]
+    fn w1_7_anything_else_is_refused_with_the_allowed_list() {
+        for variable in [
+            "i_membrane",
+            "vext",
+            "e_extracellular",
+            "m",
+            "tau1",
+            "tau_FDR",
+            "",
+            "CAI",
+            "V_M",
+        ] {
+            let msg = probe_for(variable, &["soma"])
+                .expect_err("an unlisted variable must not build a probe")
+                .to_string();
+            for spelling in ["v", "V_m", "cai", "nai", "ki", "cao", "nao", "ko"] {
+                assert!(msg.contains(spelling), "{msg} omits the allowed {spelling}");
+            }
+            if !variable.is_empty() {
+                assert!(msg.contains(variable), "{msg} must name what it refused");
+            }
+            assert!(
+                msg.contains("\"enabled\": false"),
+                "{msg} must offer the config-side way out"
+            );
+        }
+    }
+
+    /// W1.7: the last letter means nothing. These are the names the old rule took for
+    /// concentrations, and `i_membrane` — a current whose spelling reads like an internal
+    /// ion to nobody, and which the old rule left as a skipped probe either way.
+    #[test]
+    fn w1_7_no_probe_kind_is_guessed_from_a_suffix() {
+        for variable in ["mai", "naii", "caio", "vo", "qo", "i", "o"] {
+            assert!(
+                probe_for(variable, &["soma"]).is_err(),
+                "{variable} is not in the table, whatever it ends with"
+            );
+        }
+        assert!(probe_for("i_membrane", &["soma"]).is_err());
+    }
+
+    /// W1.7: `module: extracellular` asks for the field outside the cell, so `v` under it is
+    /// the extracellular potential wearing the membrane voltage's name. The corpus has 5
+    /// such reports (bmtk's `ecp`), and the variable-name lookup alone would have turned
+    /// every one into a membrane-voltage probe — a number under the wrong label, which is
+    /// the failure this item exists to remove.
+    #[test]
+    fn w1_7_extracellular_reports_are_refused_whatever_they_name() {
+        for (module, variable) in [
+            ("extracellular", "v"),
+            ("extracellular", "V_m"),
+            ("Extracellular", "cai"),
+        ] {
+            let err = probe_in(module, variable, &["soma"]).expect_err("no variable survives");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("field outside the cell"), "{msg}");
+            assert!(
+                msg.contains("extracellular potential"),
+                "{msg} must say why the name misleads"
+            );
+            assert!(
+                msg.contains("\"enabled\": false"),
+                "{msg} must offer the way out"
+            );
+        }
+        // The same variable under a module that is not the extracellular field still does.
+        assert_eq!(
+            probe_shape(&probe_for("v", &["soma"]).expect("module-independent")),
+            "voltage:soma"
+        );
+    }
+
+    /// W1.7: a whole-cell probe is legal only on cells with no compartments — and in the
+    /// corpus it usually is. 8 of the 9 voltage reports that name no `sections` (bmtk's
+    /// `point_120cells`, `point_iclamp`) target a `point_neuron` population, so `gen.rs`
+    /// writing no location for them is right, not a gap. The ninth points at a virtual
+    /// population, and a cable cell in such a set used to reach Arbor as `(region "None")`;
+    /// this check refuses both.
+    #[test]
+    fn w1_7_a_whole_cell_probe_needs_cells_with_no_compartments() {
+        let lif = [(1, KIND_LIF, "cortex"), (2, KIND_LIF, "cortex")];
+        check_probe_matches_cells(&Probe::Lif, &lif).expect("LIF cells, whole-cell probe");
+        let mixed = [(1, KIND_LIF, "cortex"), (7, KIND_CABLE, "biophys_cells")];
+        let err = check_probe_matches_cells(&Probe::Lif, &mixed)
+            .expect_err("one cable cell makes the whole-cell probe ambiguous");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("population \"biophys_cells\""), "{msg}");
+        assert!(msg.contains("a cable cell"), "{msg} must name the kind");
+        assert!(msg.contains("1 of the 2 cells"), "{msg} must count: {msg}");
+        assert!(
+            msg.contains("gid 7"),
+            "{msg} must name a cell to go and look at"
+        );
+        assert!(
+            msg.contains("\"sections\": [\"soma\"]"),
+            "{msg} must give the fix for a cable cell"
+        );
+    }
+
+    /// W1.7: the other direction, which the runner used to absorb in silence — the section
+    /// list on a compartment-less cell was dropped while the report went out as if it had
+    /// been sampled. A spike source cannot be probed either way, so it is explained apart.
+    #[test]
+    fn w1_7_a_section_probe_needs_cable_cells() {
+        let cable = Probe::CableVoltage(secs(&["soma"]));
+        check_probe_matches_cells(&cable, &[(3, KIND_CABLE, "biophys_cells")])
+            .expect("cable cells, cable probe");
+        let err = check_probe_matches_cells(
+            &Probe::CableIntConc("cai".to_string(), secs(&["soma"])),
+            &[
+                (4, KIND_LIF, "cortex"),
+                (5, KIND_LIF, "cortex"),
+                (9, KIND_SOURCE, "external"),
+            ],
+        )
+        .expect_err("neither a LIF cell nor a spike source has a soma");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("3 of the 3 cells"),
+            "{msg} must count all of them: {msg}"
+        );
+        assert!(
+            msg.contains("population \"cortex\": 2"),
+            "{msg} must group per population: {msg}"
+        );
+        assert!(msg.contains("population \"external\""), "{msg}");
+        assert!(
+            msg.contains("a LIF cell has no compartments"),
+            "{msg} must give the LIF way out"
+        );
+        assert!(
+            msg.contains("spike source"),
+            "{msg} must say a virtual node has nothing to probe"
+        );
     }
 }

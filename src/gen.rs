@@ -428,11 +428,6 @@ impl SimChunk {
                             prbs.push((Some(l.clone()), ion.clone(), ix));
                         }
                     }
-                    Probe::CableState(var, ls) => {
-                        for l in ls {
-                            prbs.push((Some(l.clone()), var.clone(), ix));
-                        }
-                    }
                     Probe::CableExtConc(ion, ls) => {
                         for l in ls {
                             prbs.push((Some(l.clone()), ion.clone(), ix));

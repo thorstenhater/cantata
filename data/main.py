@@ -376,6 +376,18 @@ class Chunk:
         del data
 
 
+# The report variables whose probe kind cantata can name, mirrored from the lookup in
+# `parse_probe` (src/sim.rs — the Python suite fails if the two drift).
+# A SONATA `variable_name` is a mechanism variable and Arbor wants a probe kind, so the
+# mapping is a lookup on the exact spelling: `cai` is calcium inside the cell and `cao`
+# is calcium outside it. Nothing is inferred from a suffix any more, and the writer
+# refuses a name that is not in the table, so a probe reaching `probes()` below is
+# either the voltage or one of the six names below. `V_m` and `v` are
+# membrane voltage and travel as the word "voltage", which is what src/gen.rs writes.
+INT_CONC_IONS = {"cai": "ca", "nai": "na", "ki": "k"}
+EXT_CONC_IONS = {"cao": "ca", "nao": "na", "ko": "k"}
+
+
 def report_name(reports, ix):
     """Directory name of probe tag `ix`, which indexes the bundle's report table.
 
@@ -840,17 +852,45 @@ class recipe(A.recipe):
         if gid in chunk.gid_to_prb:
             kind = self.cell_kind(gid)
             for loc, var, tag in chunk.gid_to_prb[gid]:
+                # A probe must be able to sample the cell it landed on. `cantata build`
+                # refuses the mismatched pairings (sim.rs:check_probe_matches_cells); the
+                # runner is where a stale or hand-written bundle would turn them into a
+                # locset that does not exist, or a section list quietly ignored.
+                if kind == A.cell_kind.cable and loc is None:
+                    raise RuntimeError(
+                        f"Probe var={var!r} on gid={gid} carries no location, but the cell "
+                        "is a cable cell, which has no whole-cell reading. Either the bundle "
+                        "is stale or it was written by hand; rebuild it with cantata."
+                    )
+                if kind == A.cell_kind.lif and loc is not None:
+                    raise RuntimeError(
+                        f"Probe var={var!r} on gid={gid} names section {loc!r}, but the cell "
+                        "is a LIF cell, which has no compartments to name. Either the bundle "
+                        "is stale or it was written by hand; rebuild it with cantata."
+                    )
                 tag = f"probe-{tag}"
                 if kind == A.cell_kind.cable:
                     loc = f'(on-components 0.5 (region "{loc}"))'
                     if var == "voltage":
                         res.append(A.cable_probe_membrane_voltage(loc, tag))
-                    elif var.endswith("i"):
-                        res.append(A.cable_probe_ion_int_concentration(loc, var[:-1], tag))
-                    elif var.endswith("o"):
-                        res.append(A.cable_probe_ion_ext_concentration(loc, var[:-1], tag))
+                    elif var in INT_CONC_IONS:
+                        res.append(
+                            A.cable_probe_ion_int_concentration(loc, INT_CONC_IONS[var], tag)
+                        )
+                    elif var in EXT_CONC_IONS:
+                        res.append(
+                            A.cable_probe_ion_ext_concentration(loc, EXT_CONC_IONS[var], tag)
+                        )
                     else:
-                        print(f"[UNSUPPORTED] Skipping cable probe: {var}.")
+                        # Unreachable for a bundle `cantata build` wrote: the writer
+                        # refuses a variable it cannot name. Raise rather than print,
+                        # because a report that silently loses a probe is the failure
+                        # this whole pass exists to remove.
+                        raise RuntimeError(
+                            f"Probing var={var!r} is not implemented: a bundle carries "
+                            f"'voltage' or one of {sorted(INT_CONC_IONS)} (internal) or "
+                            f"{sorted(EXT_CONC_IONS)} (external)."
+                        )
                 elif kind == A.cell_kind.lif:
                     if var == "voltage":
                         res.append(A.lif_probe_voltage(tag))
