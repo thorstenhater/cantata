@@ -50,12 +50,17 @@ pub fn resolve_manifest(val: &mut String, manifest: &Manifest, base: &Path) -> R
         break;
     }
     if fuel == 0 {
-        bail!("Resource path '{val}' probably contains a cyclical reference; failed to resolve after {MAX_FUEL}");
+        bail!(
+            "Resource path '{val}' probably contains a cyclical reference; failed to resolve after {MAX_FUEL}"
+        );
     }
     let base = if let Some(s) = base.to_str() {
         s.to_string()
     } else {
-        bail!("Could not interpret '{}' as a valid UTF8 path.", base.to_string_lossy());
+        bail!(
+            "Could not interpret '{}' as a valid UTF8 path.",
+            base.to_string_lossy()
+        );
     };
     // Replace './' or .// with the top-level of the simulation file
     if val.starts_with(".//") {
@@ -83,15 +88,14 @@ mod tests {
     //! to delete it and un-ignore the acceptance test.
 
     use super::*;
+    use crate::tmp::TmpDir;
     use std::path::PathBuf;
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
-    use crate::tmp::TmpDir;
 
     pub fn dir_value(dir: &Path) -> String {
         dir.to_str().expect("temp dir is not UTF-8").to_string()
     }
-
 
     fn manifest(pairs: &[(&str, &str)]) -> Manifest {
         pairs
@@ -222,7 +226,6 @@ mod tests {
             Err(RecvTimeoutError::Timeout) => None,
         }
     }
-
 
     /// a self-referencing key is an error, not a hang.
     #[test]
