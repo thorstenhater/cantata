@@ -206,7 +206,7 @@ fn build(
 
     let sim = Simulation::new(&raw).with_context(|| format!("Extracting simulation {from}"))?;
 
-    let tmp = cantata::tmp::TmpDir::new(to);
+    let tmp = cantata::tmp::TmpDir::new(to)?;
 
     // Create all required directories
     let out = tmp.0.clone();
@@ -248,7 +248,10 @@ fn build(
             for fit in chunk.decoration.iter_mut() {
                 let src = find_component(fit, &raw.components)
                     .with_context(|| format!("Searching raw fit {fit:?}"))?;
-                let tgt = acc.join(format!("{}.acc", fit.rsplit_once('.').expect(".json?").0));
+                let fnm = fit.rsplit_once('.')
+                    .ok_or_else(|| anyhow!("Expected JSON suffix, got {}", fit))?
+                    .0;
+                let tgt = acc.join(format!("{fnm}.acc"));
                 match src.extension().and_then(|s| s.to_str()) {
                     Some("json") => {
                         let inp = Fit::from_file(&src)
@@ -268,7 +271,7 @@ fn build(
                     Some(e) => anyhow::bail!("Unknown fit type {e}"),
                     None => anyhow::bail!("Unspecified fit type."),
                 }
-                *fit = format!("{}.acc", fit.rsplit_once('.').expect(".json?").0);
+                *fit = format!("{fnm}.acc");
             }
 
             let path = dat.join(format!("chunk-{idx}.cbor"));
@@ -408,7 +411,10 @@ fn main() -> Result<()> {
             } else {
                 let mut to = std::path::PathBuf::from_str(&from)?;
                 to.set_extension("sim");
-                to.file_name().and_then(|s| s.to_str()).unwrap().to_string()
+                to.file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| anyhow!("Cannot convert path to string {to:?}"))?
+                    .to_string()
             };
             build(&from, &to, chunk_size, false, spike_threshold)?;
             let _ = std::process::Command::new("python3")

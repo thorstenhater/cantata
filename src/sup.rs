@@ -314,13 +314,11 @@ pub fn resolve_manifest(val: &mut String, manifest: &Manifest, base: &Path) -> R
         );
     };
     // Replace './' or .// with the top-level of the simulation file
-    if val.starts_with(".//") {
-        *val = val.strip_prefix("./").unwrap().to_string();
-        *val = format!("{base}{val}");
+    if let Some(sfx) = val.strip_prefix(".//") {
+        *val = format!("{base}/{sfx}");
     }
-    if val.starts_with("./") {
-        *val = val.strip_prefix(".").unwrap().to_string();
-        *val = format!("{base}{val}");
+    if let Some(sfx) = val.strip_prefix("./") {
+        *val = format!("{base}/{sfx}");
     }
     if !val.starts_with('/') {
         *val = format!("{base}/{val}");
@@ -330,14 +328,6 @@ pub fn resolve_manifest(val: &mut String, manifest: &Manifest, base: &Path) -> R
 
 #[cfg(test)]
 mod tests {
-    //! Each test names its id in the doc
-    //! string, so a failure points at the work item it guards. Four ids assert
-    //! behaviour this module does not have yet — (no substitution budget, no
-    //! cycle guard, global brace stripping, and `base.to_str().unwrap()`).
-    //! Every one of them has a `pin_…` companion that asserts what the code
-    //! does *today*: the pin goes red when the fix lands, which is the reminder
-    //! to delete it and un-ignore the acceptance test.
-
     use super::*;
     use crate::tmp::TmpDir;
     use std::path::PathBuf;
@@ -579,9 +569,9 @@ mod tests {
     /// mapping whose order a user controls and a config must not depend on.
     #[test]
     fn sup_7_first_component_hit_wins_in_key_order() {
-        let tmp = TmpDir::new("find");
-        let dir_a = tmp.subdir("dir_a");
-        let dir_b = tmp.subdir("dir_b");
+        let tmp = TmpDir::new("find").unwrap();
+        let dir_a = tmp.subdir("dir_a").unwrap();
+        let dir_b = tmp.subdir("dir_b").unwrap();
         for dir in [&dir_a, &dir_b] {
             std::fs::write(dir.join("m.acc"), b"x").expect("cannot write the fixture");
         }
@@ -600,9 +590,9 @@ mod tests {
     /// a component that does not hold the file is skipped, not fatal.
     #[test]
     fn sup_7_search_continues_past_a_miss() {
-        let tmp = TmpDir::new("find2");
-        let empty = tmp.subdir("empty");
-        let holder = tmp.subdir("holder");
+        let tmp = TmpDir::new("find2").unwrap();
+        let empty = tmp.subdir("empty").unwrap();
+        let holder = tmp.subdir("holder").unwrap();
         std::fs::write(holder.join("m.acc"), b"x").expect("cannot write the fixture");
 
         let mut components = Components::new();
@@ -617,8 +607,8 @@ mod tests {
     /// a miss names the file.
     #[test]
     fn sup_7_miss_names_the_file() {
-        let tmp = TmpDir::new("find3");
-        let empty = tmp.subdir("empty");
+        let tmp = TmpDir::new("find3").unwrap();
+        let empty = tmp.subdir("empty").unwrap();
         let mut components = Components::new();
         components.insert("a_empty".to_string(), dir_value(&empty));
 

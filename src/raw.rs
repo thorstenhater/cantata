@@ -704,24 +704,27 @@ impl Simulation {
         let mut raw: SimulationRaw = serde_json::de::from_reader(rd)
             .with_context(|| format!("Parsing simulation {path:?}"))?;
 
+        let base_dir_str = base_dir
+            .to_str()
+            .ok_or_else(|| anyhow!("Couldn't convert path '{base_dir:?}' to str"))?;
         raw.manifest.insert(
             "$configdir".to_string(),
-            base_dir
-                .to_str()
-                .expect("Couldn't convert path to str")
-                .into(),
+            base_dir_str.to_string(),
         );
         raw.components
             .iter_mut()
             .try_for_each(|(_, it)| resolve_manifest(it, &raw.manifest, base_dir))?;
         raw.components
-            .insert("base_dir".into(), base_dir.to_str().unwrap().into());
+            .insert("base_dir".into(), base_dir_str.to_string());
 
         // Resolve the Network to an object
         let mut network = match raw.network {
             NetworkOrFile::Empty => return Err(anyhow!("No network defined!")),
             NetworkOrFile::File(file) => {
-                let mut path: String = base_dir.join(file).to_str().unwrap().into();
+                let mut path = base_dir.join(file)
+                    .to_str()
+                    .ok_or_else(|| anyhow!("Couldn't convert path '{base_dir:?}' to str"))?
+                    .to_string();
                 resolve_manifest(&mut path, &raw.manifest, base_dir)?;
                 let rd = std::io::BufReader::with_capacity(
                     1024 * 1024,
@@ -731,10 +734,7 @@ impl Simulation {
                     .with_context(|| format!("Parsing network {path:?}"))?;
                 net.manifest.insert(
                     "$configdir".to_string(),
-                    base_dir
-                        .to_str()
-                        .expect("Couldn't convert path to str")
-                        .into(),
+                    base_dir_str.to_string()
                 );
                 net.components
                     .iter_mut()
@@ -750,7 +750,10 @@ impl Simulation {
         // Resolve the NodeSets
         let node_sets = {
             if let Some(file) = raw.node_sets_file {
-                let mut path: String = base_dir.join(file).to_str().unwrap().into();
+                let mut path = base_dir.join(file)
+                    .to_str()
+                    .ok_or_else(|| anyhow!("Couldn't convert path '{base_dir:?}' to str"))?
+                    .to_string();
                 resolve_manifest(&mut path, &raw.manifest, base_dir)?;
                 let rd = std::io::BufReader::with_capacity(
                     1024 * 1024,
@@ -856,7 +859,7 @@ mod tests {
             obj.insert((*name).to_string(), (*body).clone());
         }
         serde_json::from_value::<Inputs>(Value::Object(obj))
-            .expect("an untranslatable input must still parse; failing to parse is W1.3, not W1.4")
+            .expect("an untranslatable input must still parse.")
     }
 
     /// W1.4: every input type cantata cannot translate is refused, named, and the

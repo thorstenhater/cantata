@@ -319,6 +319,9 @@ impl SimChunk {
                             cell_bio_ids.insert(gid as u32, (mid as u32, cid as u32));
                         }
                         acc if acc.starts_with("nml:") => {
+                            let Some(acc) = acc.strip_prefix("nml:") else {
+                                bail!("Impossible");
+                            };
                             let mid = if let Some(Attribute::String(mrf)) =
                                 attributes.get("morphology")
                             {
@@ -331,8 +334,6 @@ impl SimChunk {
                             } else {
                                 bail!("GID {gid} is a biophysical cell, but has no morphology.");
                             };
-
-                            let acc = acc.strip_prefix("nml:").unwrap();
                             if !acc_to_cid.contains_key(acc) {
                                 let cid = decoration.len();
                                 decoration.push(acc.to_string());
@@ -728,8 +729,7 @@ pub fn write_spike_set(
     }
 
     let built_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("before epoch??!?")
+        .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
 
     Ok(SpikeSetEntry {

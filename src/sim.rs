@@ -310,7 +310,11 @@ impl NodeList {
 
         let mut pops = Vec::new();
         for population in &populations {
-            let name = population.name().rsplit_once('/').unwrap().1.to_string();
+            let name = population.name()
+                .rsplit_once('/')
+                .ok_or_else(|| anyhow!("Populations require a / separator, got {}", population.name()))?
+                .1
+                .to_string();
             let size = population.dataset("node_type_id")?.size();
             let type_ids = get_int_dataset::<u32>(population, "node_type_id", size)?;
             let node_ids = get_int_dataset::<u32>(population, "node_ids", size)
@@ -337,13 +341,21 @@ impl NodeList {
                     if let Ok(dynamics_params) = group.group("dynamics_params") {
                         for param in dynamics_params.datasets()?.iter() {
                             let values = get_float_array_unsized::<f64>(param)?.1;
-                            let name: Box<str> = param.name().rsplit_once('/').unwrap().1.into();
+                            let name: Box<str> = param.name()
+                                .rsplit_once('/')
+                                .ok_or_else(|| anyhow!("Parameters require a / separator, got {}", param.name()))?
+                                .1
+                                .into();
                             dynamics.insert(name, values);
                         }
                     }
                     for param in group.datasets()?.iter() {
                         let values = get_float_array_unsized::<f64>(param)?.1;
-                        let name = param.name().rsplit_once('/').unwrap().1.into();
+                        let name: Box<str> = param.name()
+                            .rsplit_once('/')
+                            .ok_or_else(|| anyhow!("Parameters require a / separator, got {}", param.name()))?
+                            .1
+                            .into();
                         custom.insert(name, values);
                     }
 
@@ -481,7 +493,11 @@ fn read_string_attr(attr: &hdf5::Attribute) -> Result<String> {
 
 impl EdgePopulation {
     fn new(population: &hdf5::Group) -> Result<Self> {
-        let name = population.name().rsplit_once('/').unwrap().1.to_string();
+        let name = population.name()
+            .rsplit_once('/')
+            .ok_or_else(|| anyhow!("Parameters require a / separator, got {}", population.name()))?
+            .1
+            .to_string();
         span!(Level::INFO, "edge population {name}");
         let size = population.dataset("edge_type_id")?.size();
         let type_ids =
@@ -528,8 +544,12 @@ impl EdgePopulation {
             if let Ok(dynamics_params) = group.group("dynamics_params") {
                 for param in dynamics_params.datasets()?.iter() {
                     println!("   * name={} size={} ", param.name(), param.size());
-                    let values = param.read_1d::<f64>()?.to_vec();
-                    let name: Box<str> = param.name().rsplit_once('/').unwrap().1.into();
+                    let values = get_float_array_unsized::<f64>(param)?.1;
+                    let name: Box<str> = param.name()
+                        .rsplit_once('/')
+                        .ok_or_else(|| anyhow!("Parameters require a / separator, got {}", param.name()))?
+                        .1
+                        .into();
                     dynamics.insert(name, values);
                 }
             }
@@ -1691,7 +1711,7 @@ impl Simulation {
         let node_pop_id = self
             .node_populations
             .get(*node_pop_idx)
-            .expect("Unknown population");
+            .ok_or_else(|| anyhow!("Missing edge population for id {}", node_pop_idx))?;
         let node_list = &self.node_lists[node_pop_id.list_index];
         let node_population = &node_list.populations[node_pop_id.pop_index];
         let target_population = &node_population.name;
@@ -1865,7 +1885,8 @@ impl Simulation {
             .gid_to_node_population
             .get(gid)
             .ok_or_else(|| anyhow!("Unknown gid {gid}, must be in [0, {})", self.size))?;
-        let node_pop_id = self.node_populations.get(*node_pop_idx).expect("");
+        let node_pop_id = self.node_populations.get(*node_pop_idx)
+            .ok_or_else(|| anyhow!("Missing node population for id {}", node_pop_idx))?;
         let node_list = &self.node_lists[node_pop_id.list_index];
         let node_population = &node_list.populations[node_pop_id.pop_index];
         let node_index = gid - node_pop_id.start;
@@ -1911,7 +1932,8 @@ impl Simulation {
             .gid_to_node_population
             .get(gid)
             .ok_or_else(|| anyhow!("Unknown gid {gid}, must be in [0, {})", self.size))?;
-        let node_pop_id = self.node_populations.get(*node_pop_idx).expect("");
+        let node_pop_id = self.node_populations.get(*node_pop_idx)
+            .ok_or_else(|| anyhow!("Missing node population for id {}", node_pop_idx))?;
         let node_list = &self.node_lists[node_pop_id.list_index];
         let node_population = &node_list.populations[node_pop_id.pop_index];
         let node_index = gid - node_pop_id.start;
@@ -2166,12 +2188,7 @@ mod tests {
         }
     }
 
-    /// W1.5: `single_compartment` is an error, not a panic.
-    ///
-    /// It was `todo!()`, so one such row killed the build of an otherwise
-    /// translatable network with a message about an unimplemented file and line.
-    /// It stays outside the alpha (§5.10) but now says what is missing, and the
-    /// error lists the types that *are* translated.
+    /// `single_compartment` is an error, not a panic.
     #[test]
     fn w1_5_single_compartment_is_a_typed_error_and_not_a_panic() {
         let node = node_type("4 cells single_compartment hh_sc.oc m2.swc");

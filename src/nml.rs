@@ -1,4 +1,5 @@
 use crate::err::Result;
+use anyhow::anyhow;
 use crate::r#gen::ACC_VERSION;
 use std::path::Path;
 
@@ -29,7 +30,9 @@ const PARAMS: &[(&str, &str, &str)] = &[
 const GLOBAL: &[(&str, &str)] = &[("Ih", "ehcn"), ("pas", "e")];
 
 pub fn mk_acc(data: &Path) -> Result<String> {
-    let data = data.to_str().unwrap().to_string();
+    let data = data.to_str()
+        .ok_or_else(|| anyhow!("Could not turn path into string"))?
+        .to_string();
     let mut lems = nml2::lems::file::LemsFile::core();
     nml2::get_runtime_types(&mut lems, std::slice::from_ref(&data))?;
     let cells = nml2::acc::to_cell_list(
@@ -43,7 +46,8 @@ pub fn mk_acc(data: &Path) -> Result<String> {
             cells.len()
         );
     }
-    let (_, cell) = cells.first_key_value().unwrap();
+    let (_, cell) = cells.first_key_value()
+        .ok_or_else(|| anyhow!("Must have at least one cell"))?;
     let mut decor = cell.decor.clone();
     for it in decor.iter_mut() {
         if let nml2::acc::Decor::Paint(_, nml2::acc::Paintable::Mech(mech, params)) = it {
