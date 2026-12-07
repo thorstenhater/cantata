@@ -4,13 +4,13 @@ use crate::{
     fit::Attribute,
     r#gen::{KIND_CABLE, KIND_LIF, KIND_SOURCE},
     raw,
-    sup::{Components, find_component},
+    sup::*,
 };
 use anyhow::{anyhow, bail};
 use hdf5_metno as hdf5;
 use serde::{Deserialize, Serialize};
 use std::{fs::File, path::Path, str::FromStr};
-use tracing::{Level, event, span};
+use tracing::{Level, event, span, warn};
 
 /// Model types currently known to SONATA
 ///
@@ -170,7 +170,7 @@ fn drop_sentinels(attributes: &mut Map<Box<str>, Attribute>, dropped: &mut Map<B
 /// and 500 identical warnings teach nothing about the 501st row.
 fn report_sentinels(dropped: &Map<Box<str>, usize>, table: &str, path: &Path) {
     for (column, rows) in dropped {
-        eprintln!(
+        warn!(
             "[NOTE] {table} {}: dropped {rows} sentinel value(s) (one of NULL, NONE, null, none, \
              empty) from column {column}",
             path.display(),
@@ -311,27 +311,21 @@ impl NodeList {
         let mut pops = Vec::new();
         for population in &populations {
             let name = population.name().rsplit_once('/').unwrap().1.to_string();
-            let type_ids = get_dataset::<u32>(population, "node_type_id")?;
-            let size = type_ids.len();
-            let node_ids = get_dataset::<u32>(population, "node_id")
-                .unwrap_or_else(|_| (0..size as u32).collect::<Vec<_>>());
-            if size != node_ids.len() {
-                anyhow::bail!(
-                    "Population {name} in {path:?} has mismatched #type_ids ./. #node_ids"
-                )
-            }
-            let group_ids = get_dataset::<u32>(population, "node_group_id")?;
-            if size != group_ids.len() {
-                anyhow::bail!(
-                    "Population {name} in {path:?} has mismatched #type_ids ./. #group_id"
-                )
-            }
-            let group_indices = get_dataset::<u32>(population, "node_group_index")?;
-            if size != group_indices.len() {
-                anyhow::bail!(
-                    "Population {name} in {path:?} has mismatched #type_ids ./. #group_index"
-                )
-            }
+            let size = population.dataset("node_type_id")?.size();
+            let type_ids = get_int_dataset::<u32>(population, "node_type_id", size)?;
+            let node_ids = get_int_dataset::<u32>(population, "node_ids", size)
+                .with_context(|| {
+                    format!("Reading node ids of node population data {name} of size {size}")
+                })
+                .unwrap_or_else(|_| (0..size as u32).collect());
+            let group_ids = get_int_dataset::<u32>(population, "node_group_id", size)
+                .with_context(|| {
+                    format!("Reading group ids of node population data {name} of size {size}")
+                })?;
+            let group_indices = get_int_dataset::<u32>(population, "node_group_index", size)
+                .with_context(|| {
+                    format!("Reading group indices of node population data {name} of size {size}")
+                })?;
             let mut groups = Vec::new();
             // NOTE We assume here that group ids are contiguous; yet, that is
             // said nowhere.
@@ -342,13 +336,13 @@ impl NodeList {
                     let mut custom = Map::new();
                     if let Ok(dynamics_params) = group.group("dynamics_params") {
                         for param in dynamics_params.datasets()?.iter() {
-                            let values = param.read_1d::<f64>()?.to_vec();
+                            let values = get_float_array_unsized::<f64>(param)?.1;
                             let name: Box<str> = param.name().rsplit_once('/').unwrap().1.into();
                             dynamics.insert(name, values);
                         }
                     }
                     for param in group.datasets()?.iter() {
-                        let values = param.read_1d::<f64>()?.to_vec();
+                        let values = get_float_array_unsized::<f64>(param)?.1;
                         let name = param.name().rsplit_once('/').unwrap().1.into();
                         custom.insert(name, values);
                     }
@@ -481,7 +475,7 @@ fn read_string_attr(attr: &hdf5::Attribute) -> Result<String> {
             .read_scalar::<hdf5::types::VarLenAscii>()?
             .as_str()
             .to_string()),
-        _ => anyhow::bail!("Extracting attribute; not a string, but {dtype}"),
+        _ => bail!("Extracting attribute; not a string, but {dtype}"),
     }
 }
 
@@ -489,46 +483,47 @@ impl EdgePopulation {
     fn new(population: &hdf5::Group) -> Result<Self> {
         let name = population.name().rsplit_once('/').unwrap().1.to_string();
         span!(Level::INFO, "edge population {name}");
-        let type_ids = get_dataset(population, "edge_type_id")?;
-        let size = type_ids.len();
-        let group_ids = get_dataset::<u32>(population, "edge_group_id")?;
-        if size != group_ids.len() {
-            anyhow::bail!("Population {name} has mismatched #type_ids ./. #group_id")
-        }
-        let group_indices = get_dataset::<u32>(population, "edge_group_index")?;
-        if size != group_indices.len() {
-            anyhow::bail!("Population {name} has mismatched #type_ids ./. #group_index")
-        }
+        let size = population.dataset("edge_type_id")?.size();
+        let type_ids =
+            get_int_dataset::<u32>(population, "edge_type_id", size).with_context(|| {
+                format!("Extracting type ids from population {name} of size {size}")
+            })?;
+        let group_ids =
+            get_int_dataset::<u32>(population, "edge_group_id", size).with_context(|| {
+                format!("Extracting group ids from population {name} of size {size}")
+            })?;
+        let group_indices = get_int_dataset::<u32>(population, "edge_group_index", size)
+            .with_context(|| {
+                format!("Extracting group indices from population {name} of size {size}")
+            })?;
         let sources = population
             .dataset("source_node_id")
             .with_context(|| format!("Extracting source indices from population {name}"))?;
-        let source_ids = sources.read_1d::<u32>()?.to_vec();
-        if size != source_ids.len() {
-            anyhow::bail!("Population {name} has mismatched #type_ids ./. #source_ids")
-        }
+        let source_ids = get_int_array::<u32>(&sources, size)
+            .with_context(|| format!("Extracting source ids from population {name}"))?;
         let source_pop = sources.attr("node_population").with_context(|| {
             format!("Extracting source population from population {name}; not found")
         })?;
         let source_pop = read_string_attr(&source_pop)?;
-        eprintln!("{source_pop:?}");
         let targets = population
             .dataset("target_node_id")
             .with_context(|| format!("Extracting target indices from population {name}"))?;
 
-        let target_ids = targets.read_1d::<u32>()?.to_vec();
+        let target_ids = get_int_array::<u32>(&targets, targets.size())
+            .with_context(|| format!("Extracting target ids from population {name}"))?;
         let target_pop = targets.attr("node_population").with_context(|| {
             format!("Extracting target population from population {name}; not found")
         })?;
         let target_pop = read_string_attr(&target_pop)?;
         if size != target_ids.len() {
-            anyhow::bail!("Population {name} has mismatched #type_ids ./. #target_ids")
+            bail!("Population {name} has mismatched #type_ids ./. #target_ids")
         }
         event!(name: "Edges", Level::INFO, "{name} #edges={size}");
         let mut group_id = 0;
         let mut groups = Vec::new();
         while let Ok(group) = population.group(&format!("{group_id}")) {
             event!(name: "EdgeGroup", Level::INFO, "group={group_id}");
-            let where_ = format!("edge group {group_id} of population {name}");
+            let what = format!("edge group {group_id} of population {name}");
             let mut dynamics = Map::new();
             if let Ok(dynamics_params) = group.group("dynamics_params") {
                 for param in dynamics_params.datasets()?.iter() {
@@ -538,11 +533,11 @@ impl EdgePopulation {
                     dynamics.insert(name, values);
                 }
             }
-            let x = group_floats(&group, "afferent_section_xcoords", &where_)?;
-            let y = group_floats(&group, "afferent_section_ycoords", &where_)?;
-            let z = group_floats(&group, "afferent_section_zcoords", &where_)?;
-            let weight = group_floats(&group, "syn_weight", &where_)?;
-            let delay = group_floats(&group, "delay", &where_)?;
+            let x = group_floats(&group, "afferent_section_xcoords", &what, size)?;
+            let y = group_floats(&group, "afferent_section_ycoords", &what, size)?;
+            let z = group_floats(&group, "afferent_section_zcoords", &what, size)?;
+            let weight = group_floats(&group, "syn_weight", &what, size)?;
+            let delay = group_floats(&group, "delay", &what, size)?;
 
             groups.push(EdgeGroup {
                 id: group_id,
@@ -577,13 +572,6 @@ pub struct EdgeList {
     populations: Vec<EdgePopulation>,
 }
 
-fn get_dataset<T: hdf5::H5Type + Clone>(g: &hdf5::Group, nm: &str) -> Result<Vec<T>> {
-    Ok(g.dataset(nm)
-        .with_context(|| format!("Group {} has no dataset {nm}", g.name()))?
-        .read_1d::<T>()?
-        .to_vec())
-}
-
 /// Read a per-edge float dataset as `f32`, or `Ok(None)` when the group does not
 /// carry it.
 ///
@@ -592,19 +580,59 @@ fn get_dataset<T: hdf5::H5Type + Clone>(g: &hdf5::Group, nm: &str) -> Result<Vec
 /// a float64 dataset — legal for SONATA, and what several writers emit — is now
 /// read and narrowed, and a genuinely unreadable one is an error naming the
 /// group and the dataset (A1: no panic on data).
-fn group_floats(group: &hdf5::Group, dataset: &str, where_: &str) -> Result<Option<Vec<f32>>> {
+fn group_floats(
+    group: &hdf5::Group,
+    dataset: &str,
+    what: &str,
+    expected_size: usize,
+) -> Result<Option<Vec<f32>>> {
+    use hdf5_metno::types::TypeDescriptor::*;
+    use hdf5_metno::types::*;
     let Ok(ds) = group.dataset(dataset) else {
         return Ok(None);
     };
-    if let Ok(v) = ds.read_1d::<f32>() {
-        return Ok(Some(v.to_vec()));
+    if ds.ndim() != 1 {
+        bail!(
+            "Attribute '{what}' must be 1d float array ndim={}.",
+            ds.ndim()
+        );
     }
-    match ds.read_1d::<f64>() {
-        Ok(v) => Ok(Some(v.iter().map(|x| *x as f32).collect())),
-        Err(e) => Err(anyhow!(
-            "Reading dataset {dataset} of {where_}: neither float32 nor float64 ({e}); the \
-             dataset exists but cannot be read as numbers."
-        )),
+    if ds.size() == 0 {
+        warn!(
+            "Attribute '{what}' must have size {expected_size}, have {}.",
+            ds.size()
+        );
+        return Ok(None);
+    }
+    let dtype = ds.dtype()?.to_descriptor();
+    let inner = match dtype {
+        Ok(FixedArray(inner, _)) => *inner,
+        Ok(VarLenArray(inner)) => *inner,
+        Ok(inner) => inner,
+        _ => bail!("Edge attribute '{what}' must be 1d float array dtype={dtype:?}."),
+    };
+    match inner {
+        Float(FloatSize::U4) => {
+            let arr = ds.read_1d::<f32>()?;
+            if arr.len() != expected_size {
+                bail!(
+                    "Attribute f32 '{what}' must have size {expected_size}, have {}.",
+                    arr.len()
+                );
+            }
+            Ok(Some(arr.to_vec()))
+        }
+        Float(FloatSize::U8) => {
+            let arr = ds.read_1d::<f64>()?;
+            if arr.len() != expected_size {
+                bail!(
+                    "Attribute f64 '{what}' must have size {expected_size}, have {}.",
+                    arr.len()
+                );
+            }
+            Ok(Some(arr.iter().map(|x| *x as f32).collect()))
+        }
+        _ => bail!("Unexpected array type {:?} for '{what}'", inner),
     }
 }
 
@@ -1307,9 +1335,9 @@ pub fn read_sonata_spikes(components: &Components, inputs: &raw::Inputs) -> Resu
                     }
                     None => false,
                 };
-                let nodes = get_dataset::<u64>(&spikes, "node_ids")
+                let (size, nodes) = get_int_dataset_unsized::<u32>(&spikes, "node_ids")
                     .with_context(|| format!("Reading node_ids from {ifn:?}"))?;
-                let times = get_dataset::<f64>(&spikes, "timestamps")
+                let times = get_float_dataset::<f64>(&spikes, "timestamps", size)
                     .with_context(|| format!("Reading timestamps from {ifn:?}"))?;
                 if times.len() != nodes.len() {
                     bail!(
@@ -1320,15 +1348,7 @@ pub fn read_sonata_spikes(components: &Components, inputs: &raw::Inputs) -> Resu
                     );
                 }
                 for (id, ts) in nodes.iter().zip(times.iter()) {
-                    // Spec says uint64; cantata's gid layout is u32.
-                    let Ok(id) = u32::try_from(*id) else {
-                        bail!(
-                            "Spike file {:?} has node_id {id} for {node_set_name}, which exceeds \
-                             the 32 bit node id range cantata supports",
-                            ifn
-                        )
-                    };
-                    group.trains.entry(id).or_default().push(*ts);
+                    group.trains.entry(*id).or_default().push(*ts);
                 }
                 // Sorting claims are only usable for a node set fed by exactly
                 // one file: a union of two sorted files is not sorted.

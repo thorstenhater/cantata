@@ -1,5 +1,6 @@
 use crate::{Map, err::Result};
 use anyhow::bail;
+use hdf5_metno as hdf5;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -7,6 +8,249 @@ use std::str::FromStr;
 pub type Manifest = Map<String, String>;
 
 pub type Components = Map<String, String>;
+
+pub fn get_int_array<T>(ds: &hdf5::Dataset, expected_size: usize) -> Result<Vec<T>>
+where
+    T: hdf5::H5Type
+        + Clone
+        + Copy
+        + TryFrom<u16>
+        + TryFrom<i32>
+        + TryFrom<i64>
+        + TryFrom<u16>
+        + TryFrom<u32>
+        + TryFrom<u64>,
+{
+    use hdf5_metno::types::TypeDescriptor::*;
+    use hdf5_metno::types::*;
+    if ds.ndim() != 1 {
+        bail!("Attribute  must be 1d integer array ndim={}.", ds.ndim());
+    }
+    if ds.size() == 0 {
+        bail!(
+            "Attribute  must have size {expected_size}, have {}.",
+            ds.size()
+        );
+    }
+    let dtype = ds.dtype()?.to_descriptor();
+    let inner = match dtype {
+        Ok(FixedArray(inner, _)) => *inner,
+        Ok(VarLenArray(inner)) => *inner,
+        Ok(inner) => inner,
+        _ => bail!("Attribute  must be 1d integer array, found dtype={dtype:?}."),
+    };
+    let res: Option<Vec<T>> = match inner {
+        Integer(IntSize::U4) => {
+            let arr = ds.read_1d::<i32>()?;
+            if arr.len() != expected_size {
+                bail!(
+                    "Attribute u32  must have size {expected_size}, have {}.",
+                    arr.len()
+                );
+            }
+            arr.iter()
+                .map(|x| T::try_from(*x))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()
+        }
+        Integer(IntSize::U8) => {
+            let arr = ds.read_1d::<i64>()?;
+            if arr.len() != expected_size {
+                bail!(
+                    "Attribute must have size {expected_size}, have {}.",
+                    arr.len()
+                );
+            }
+            arr.iter()
+                .map(|x| T::try_from(*x))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()
+        }
+        Unsigned(IntSize::U2) => {
+            let arr = ds.read_1d::<u16>()?;
+            if arr.len() != expected_size {
+                bail!(
+                    "Attribute must have size {expected_size}, have {}.",
+                    arr.len()
+                );
+            }
+            arr.iter()
+                .map(|x| T::try_from(*x))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()
+        }
+        Unsigned(IntSize::U4) => {
+            let arr = ds.read_1d::<u32>()?;
+            if arr.len() != expected_size {
+                bail!(
+                    "Attribute must have size {expected_size}, have {}.",
+                    arr.len()
+                );
+            }
+            arr.iter()
+                .map(|x| T::try_from(*x))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()
+        }
+        Unsigned(IntSize::U8) => {
+            let arr = ds.read_1d::<u64>()?;
+            if arr.len() != expected_size {
+                bail!(
+                    "Attribute must have size {expected_size}, have {}.",
+                    arr.len()
+                );
+            }
+            arr.iter()
+                .map(|x| T::try_from(*x))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()
+        }
+        _ => bail!("Unexpected int array type {:?}", inner),
+    };
+    if let Some(vs) = res {
+        Ok(vs)
+    } else {
+        bail!("Could not convert dataset to output format");
+    }
+}
+
+fn get_float_array<T>(ds: &hdf5::Dataset, expected_size: usize) -> Result<Vec<T>>
+where
+    T: hdf5::H5Type + Clone + Copy + TryFrom<f32> + TryFrom<f64>,
+{
+    use hdf5_metno::types::TypeDescriptor::*;
+    use hdf5_metno::types::*;
+    if ds.ndim() != 1 {
+        bail!("Attribute  must be 1d float array ndim={}.", ds.ndim());
+    }
+    if ds.size() == 0 {
+        bail!(
+            "Attribute must have size {expected_size}, have {}.",
+            ds.size()
+        );
+    }
+    let dtype = ds.dtype()?.to_descriptor();
+    let inner = match dtype {
+        Ok(FixedArray(inner, _)) => *inner,
+        Ok(VarLenArray(inner)) => *inner,
+        Ok(inner) => inner,
+        _ => bail!("Attribute  must be 1d integer array, found dtype={dtype:?}."),
+    };
+    let res: Option<Vec<T>> = match inner {
+        Float(FloatSize::U4) => {
+            let arr = ds.read_1d::<f32>()?;
+            if arr.len() != expected_size {
+                bail!(
+                    "Attribute u32  must have size {expected_size}, have {}.",
+                    arr.len()
+                );
+            }
+            arr.iter()
+                .map(|x| T::try_from(*x))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()
+        }
+        Float(FloatSize::U8) => {
+            let arr = ds.read_1d::<f64>()?;
+            if arr.len() != expected_size {
+                bail!(
+                    "Attribute must have size {expected_size}, have {}.",
+                    arr.len()
+                );
+            }
+            arr.iter()
+                .map(|x| T::try_from(*x))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()
+        }
+        _ => bail!("Unexpected float array type {:?}", inner),
+    };
+    if let Some(vs) = res {
+        Ok(vs)
+    } else {
+        bail!("Could not convert dataset to output format");
+    }
+}
+
+pub fn get_float_array_unsized<T>(ds: &hdf5::Dataset) -> Result<(usize, Vec<T>)>
+where
+    T: hdf5::H5Type + Clone + Copy + TryFrom<f32> + TryFrom<f64>,
+{
+    let size = ds.size();
+    Ok((size, get_float_array::<T>(ds, size)?))
+}
+
+pub fn get_int_array_unsized<T>(ds: &hdf5::Dataset) -> Result<(usize, Vec<T>)>
+where
+    T: hdf5::H5Type
+        + Clone
+        + Copy
+        + TryFrom<u16>
+        + TryFrom<i32>
+        + TryFrom<i64>
+        + TryFrom<u16>
+        + TryFrom<u32>
+        + TryFrom<u64>,
+{
+    let size = ds.size();
+    Ok((size, get_int_array::<T>(ds, size)?))
+}
+
+pub fn get_float_dataset_unsized<T>(group: &hdf5::Group, nm: &str) -> Result<(usize, Vec<T>)>
+where
+    T: hdf5::H5Type + Clone + Copy + TryFrom<f32> + TryFrom<f64>,
+{
+    let Ok(ds) = group.dataset(nm) else {
+        bail!("Attribute '{nm}' must be 1d array.");
+    };
+    get_float_array_unsized::<T>(&ds)
+}
+
+pub fn get_int_dataset_unsized<T>(group: &hdf5::Group, nm: &str) -> Result<(usize, Vec<T>)>
+where
+    T: hdf5::H5Type
+        + Clone
+        + Copy
+        + TryFrom<u16>
+        + TryFrom<i32>
+        + TryFrom<i64>
+        + TryFrom<u16>
+        + TryFrom<u32>
+        + TryFrom<u64>,
+{
+    let Ok(ds) = group.dataset(nm) else {
+        bail!("Attribute '{nm}' must be 1d array.");
+    };
+    get_int_array_unsized::<T>(&ds)
+}
+
+pub fn get_int_dataset<T>(group: &hdf5::Group, nm: &str, expected_size: usize) -> Result<Vec<T>>
+where
+    T: hdf5::H5Type
+        + Clone
+        + Copy
+        + TryFrom<u16>
+        + TryFrom<i32>
+        + TryFrom<i64>
+        + TryFrom<u16>
+        + TryFrom<u32>
+        + TryFrom<u64>,
+{
+    let Ok(ds) = group.dataset(nm) else {
+        bail!("Attribute '{nm}' must be 1d array.");
+    };
+    get_int_array::<T>(&ds, expected_size)
+}
+
+pub fn get_float_dataset<T>(group: &hdf5::Group, nm: &str, expected_size: usize) -> Result<Vec<T>>
+where
+    T: hdf5::H5Type + Clone + Copy + TryFrom<f32> + TryFrom<f64>,
+{
+    let Ok(ds) = group.dataset(nm) else {
+        bail!("Attribute '{nm}' must be 1d array.");
+    };
+    get_float_array::<T>(&ds, expected_size)
+}
 
 const MAX_FUEL: u64 = 250;
 
@@ -23,7 +267,6 @@ pub fn find_component(file: &str, components: &Map<String, String>) -> Result<st
 }
 
 pub fn resolve_manifest(val: &mut String, manifest: &Manifest, base: &Path) -> Result<()> {
-    println!("Start: {val}");
     // fuel: whenever we exceed this many iterations, we assume a cycle in the
     // substitution and bail.
     let mut fuel = MAX_FUEL;
@@ -32,7 +275,6 @@ pub fn resolve_manifest(val: &mut String, manifest: &Manifest, base: &Path) -> R
         for (k, v) in manifest {
             if val.contains(k) {
                 *val = val.replace(k, v);
-                println!("key={k} => {val}");
                 fuel -= 1;
                 continue 'a;
             }
@@ -40,7 +282,6 @@ pub fn resolve_manifest(val: &mut String, manifest: &Manifest, base: &Path) -> R
             if val.contains(&k) {
                 *val = val.replace(&k, v);
                 fuel -= 1;
-                println!("key={k} => {val}");
                 continue 'a;
             }
         }
