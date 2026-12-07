@@ -1037,13 +1037,26 @@ pub enum Probe {
 }
 
 /// The words a user needs for a cell kind, in the same order the kinds are numbered.
-fn kind_words(kind: u32) -> &'static str {
-    match kind {
-        KIND_CABLE => "a cable cell",
-        KIND_LIF => "a LIF cell",
-        KIND_SOURCE => "a spike source",
-        _ => "a cell of a kind cantata did not write",
+///
+/// `plural` matters because the messages count offenders: "1 of its cells is a LIF cell"
+/// and "2 of its cells are LIF cells" are both right, and neither wording fits the other.
+fn kind_words(kind: u32, plural: bool) -> &'static str {
+    match (kind, plural) {
+        (KIND_CABLE, false) => "a cable cell",
+        (KIND_CABLE, true) => "cable cells",
+        (KIND_LIF, false) => "a LIF cell",
+        (KIND_LIF, true) => "LIF cells",
+        (KIND_SOURCE, false) => "a spike source",
+        (KIND_SOURCE, true) => "spike sources",
+        (_, false) => "a cell of a kind cantata did not write",
+        (_, true) => "cells of a kind cantata did not write",
     }
+}
+
+/// "is" or "are", for the subject "<n> of the cells", which is singular exactly when one
+/// cell is involved.
+fn is_are(n: usize) -> &'static str {
+    if n == 1 { "is" } else { "are" }
 }
 
 /// A probe must be able to sample the cells it lands on (W1.7).
@@ -1062,16 +1075,9 @@ fn kind_words(kind: u32) -> &'static str {
 /// them).
 fn check_probe_matches_cells(probe: &Probe, cells: &[(u32, u32, &str)]) -> Result<()> {
     let whole_cell = matches!(probe, Probe::Lif);
-    // (population, kind) -> how many of the report's cells it accounts for, plus one gid
-    // as an example the user can go and look at.
-    let mut offenders: Map<(&str, u32), (usize, u32)> = Map::new();
-    for (gid, kind, population) in cells {
-        if *kind != if whole_cell { KIND_LIF } else { KIND_CABLE } {
-            let entry = offenders.entry((population, *kind)).or_insert((0, *gid));
-            entry.0 += 1;
-        }
-    }
-    if offenders.is_empty() {
+    let want = if whole_cell { KIND_LIF } else { KIND_CABLE };
+    let (report, kinds, bad) = offender_lines(cells, |kind| kind == want);
+    if bad == 0 {
         return Ok(());
     }
     let asked = if whole_cell {
@@ -1080,37 +1086,108 @@ fn check_probe_matches_cells(probe: &Probe, cells: &[(u32, u32, &str)]) -> Resul
     } else {
         "names `sections` to sample, which only a cable cell has compartments for"
     };
-    let mut report = String::new();
     let mut hints = String::new();
-    let mut bad = 0usize;
-    for ((population, kind), (count, gid)) in &offenders {
-        bad += count;
-        report.push_str(&format!(
-            "\n  population {population:?}: {count} of its cells are {}, e.g. gid {gid}",
-            kind_words(*kind)
-        ));
-        let hint = match *kind {
-            KIND_CABLE => {
-                "  to sample a cable cell, say which compartments: \"sections\": [\"soma\"]"
-            }
-            KIND_LIF => {
-                "  a LIF cell has no compartments: drop \"sections\" to probe it as a whole"
-            }
-            _ => {
-                "  a spike source records spikes and has no state to probe: leave it out of \
-                  the report's `cells`"
-            }
-        };
-        if !hints.contains(hint) {
-            hints.push_str(hint);
-            hints.push('\n');
-        }
+    for kind in &kinds {
+        hints.push_str(probe_hint(*kind));
+        hints.push('\n');
     }
     bail!(
         "{asked}, but {bad} of the {} cells it covers cannot be probed that way:{report}\n\
          {hints}Or narrow `cells` to the populations that fit the report as written.",
         cells.len(),
     );
+}
+
+/// A current clamp is driven through a compartment, so it can only land on a cell that
+/// has compartments (W1.18).
+///
+/// `gen.rs` writes `current_clamps` for every gid an input's node set resolves to, and
+/// the runner reads that map only while it builds a cable cell: a clamp on a LIF cell or
+/// a spike source is written into the chunk, never read back, and the stimulus
+/// disappears without a word. The runner states the invariant in a comment on the field
+/// (`must only be set if kind[gid] == cable`) and nothing on either side enforced it, so
+/// a stimulus the config paid for was the one translation loss no check existed to
+/// catch. Offenders are aggregated as a report's are, but the way out is always the
+/// same here: narrow the node set. No field like `sections` can rescue a cell that has
+/// no compartments.
+fn check_clamp_targets_cells(input: &str, cells: &[(u32, u32, &str)]) -> Result<()> {
+    let (report, kinds, bad) = offender_lines(cells, |kind| kind == KIND_CABLE);
+    if bad == 0 {
+        return Ok(());
+    }
+    let mut hints = String::new();
+    for kind in &kinds {
+        let hint = match *kind {
+            KIND_LIF => {
+                "  a LIF cell has no compartments to inject into: an i_clamp cannot reach it"
+            }
+            _ => {
+                "  a spike source emits spikes and has no state to inject into: leave it \
+                  out of the input's `node_set`"
+            }
+        };
+        hints.push_str(hint);
+        hints.push('\n');
+    }
+    bail!(
+        "current clamp {input:?} drives a cell through a compartment, which only a cable \
+         cell has, but {bad} of the {} cells its node set resolves to {} not \
+         {}:{report}\n{hints}Or narrow the input's `node_set` to cable cells.",
+        cells.len(),
+        is_are(bad),
+        kind_words(KIND_CABLE, bad != 1),
+    );
+}
+
+/// The cells a build-time check cannot accept, grouped per population.
+///
+/// Returns the report lines, the kinds present in first-seen order, and the total count
+/// of offenders. Each line names the population, how many of its cells are involved, and
+/// one gid to go and look at: a report or input spanning twelve populations is fixed
+/// population by population, not gid by gid. All offenders are reported at once, so a
+/// config with three unusable populations costs one edit round instead of three.
+fn offender_lines(
+    cells: &[(u32, u32, &str)],
+    accept: impl Fn(u32) -> bool,
+) -> (String, Vec<u32>, usize) {
+    // (population, kind) -> how many of its cells this accounts for, plus one example.
+    let mut groups: Map<(&str, u32), (usize, u32)> = Map::new();
+    for (gid, kind, population) in cells {
+        if !accept(*kind) {
+            let entry = groups.entry((population, *kind)).or_insert((0, *gid));
+            entry.0 += 1;
+        }
+    }
+    let mut report = String::new();
+    let mut kinds = Vec::new();
+    let mut bad = 0usize;
+    for ((population, kind), (count, gid)) in &groups {
+        bad += count;
+        if !kinds.contains(kind) {
+            kinds.push(*kind);
+        }
+        report.push_str(&format!(
+            "\n  population {population:?}: {count} of its cells {} {}, e.g. gid {gid}",
+            is_are(*count),
+            kind_words(*kind, *count != 1)
+        ));
+    }
+    (report, kinds, bad)
+}
+
+/// The way out for one kind of cell that cannot carry a probe. The two repairs are
+/// opposites — a cable cell needs `sections` named, a LIF cell needs them dropped — so
+/// the line depends on the kind of the offending cell, not on how the report was
+/// written.
+fn probe_hint(kind: u32) -> &'static str {
+    match kind {
+        KIND_CABLE => "  to sample a cable cell, say which compartments: \"sections\": [\"soma\"]",
+        KIND_LIF => "  a LIF cell has no compartments: drop \"sections\" to probe it as a whole",
+        _ => {
+            "  a spike source records spikes and has no state to probe: leave it out of \
+              the report's `cells`"
+        }
+    }
 }
 
 #[allow(non_snake_case)]
@@ -1179,12 +1256,12 @@ fn check_spike_module(module: &str) -> Result<()> {
 pub fn read_sonata_spikes(components: &Components, inputs: &raw::Inputs) -> Result<SonataSpikes> {
     let mut groups: Map<Box<str>, TrainGroup> = Map::new();
     let mut source_files = Vec::new();
-    for (name, input) in inputs {
-        if let raw::Input::Spikes {
+    for (name, entry) in inputs {
+        if let Some(raw::Input::Spikes {
             module,
             input_file,
             node_set,
-        } = input
+        }) = entry.input()
         {
             check_spike_module(module).with_context(|| format!("Checking input {name:?}"))?;
             let node_set_name: Box<str> = match node_set {
@@ -1496,17 +1573,17 @@ impl Simulation {
             .collect()
     }
 
-    fn read_iclamps(&mut self, inputs: &Map<String, raw::Input>) -> Result<()> {
+    fn read_iclamps(&mut self, inputs: &raw::Inputs) -> Result<()> {
         let mut tag = 0;
-        for input in inputs.values() {
-            if let raw::Input::CurrentClamp {
+        for (name, entry) in inputs {
+            if let Some(raw::Input::CurrentClamp {
                 amp,
                 delay,
                 duration,
                 node_set,
                 enabled,
                 ..
-            } = input
+            }) = entry.input()
             {
                 if !enabled {
                     continue;
@@ -1517,9 +1594,16 @@ impl Simulation {
                     .as_ref()
                     .ok_or_else(|| anyhow!("No nodeset given."))?;
                 let gids = self.resolve_nodeset(set)?;
+                // A clamp has to land on a cell that has compartments (W1.18): the
+                // runner only reads `current_clamps` when it builds a cable cell, so on
+                // any other kind the stimulus would be written out and never read.
+                let covered = self
+                    .covered_kinds(&gids)
+                    .with_context(|| format!("current clamp input {name:?}"))?;
+                check_clamp_targets_cells(name, &covered)?;
                 // TODO find a better way here, there might be `electrode_file` present...
                 let location = String::from("(location 0 0.5)");
-                eprintln!("Using placeholder current clamp location {location} for {input:?}.");
+                eprintln!("Using placeholder current clamp location {location} for {entry:?}.");
                 for gid in gids.into_iter() {
                     for ix in 0..amp.len() {
                         let ic = IClamp {
@@ -2614,8 +2698,8 @@ mod tests {
             "{msg} must count all of them: {msg}"
         );
         assert!(
-            msg.contains("population \"cortex\": 2"),
-            "{msg} must group per population: {msg}"
+            msg.contains("population \"cortex\": 2 of its cells are LIF cells, e.g. gid 4"),
+            "{msg} must group per population and agree in number: {msg}"
         );
         assert!(msg.contains("population \"external\""), "{msg}");
         assert!(
@@ -2625,6 +2709,50 @@ mod tests {
         assert!(
             msg.contains("spike source"),
             "{msg} must say a virtual node has nothing to probe"
+        );
+    }
+
+    /// W1.18: a clamp on a cell with no compartments was written into the chunk and
+    /// never read back, so the stimulus disappeared without a word. Both other kinds are
+    /// named, counted, and given the one fix that exists here: narrow the node set.
+    #[test]
+    fn w1_18_a_clamp_needs_cable_cells() {
+        check_clamp_targets_cells("soma_stim", &[(1, KIND_CABLE, "biophys_cells")])
+            .expect("a cable cell takes a clamp");
+
+        let err = check_clamp_targets_cells(
+            "soma_stim",
+            &[
+                (0, KIND_CABLE, "biophys_cells"),
+                (4, KIND_LIF, "point_cells"),
+                (9, KIND_SOURCE, "external"),
+            ],
+        )
+        .expect_err("a LIF cell and a spike source have no compartment to inject into");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("current clamp \"soma_stim\""),
+            "{msg} must name the input"
+        );
+        assert!(
+            msg.contains("2 of the 3 cells its node set resolves to"),
+            "{msg} must count the offenders: {msg}"
+        );
+        assert!(
+            msg.contains("population \"point_cells\": 1 of its cells is a LIF cell, e.g. gid 4"),
+            "{msg} must group per population and name a gid: {msg}"
+        );
+        assert!(
+            msg.contains("population \"external\": 1 of its cells is a spike source"),
+            "{msg} must name the spike source too: {msg}"
+        );
+        assert!(
+            msg.contains("an i_clamp cannot reach it"),
+            "{msg} must say why the LIF cell cannot take it"
+        );
+        assert!(
+            msg.contains("Or narrow the input's `node_set` to cable cells."),
+            "{msg} must give the way out"
         );
     }
 }

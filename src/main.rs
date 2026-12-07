@@ -155,13 +155,24 @@ fn apply_input_overrides(
                 .with_context(|| format!("Resolving override {name}={path}"))?;
         }
         match inputs.get_mut(name) {
-            Some(raw::Input::Spikes { input_file, .. }) => *input_file = vec![path],
-            Some(_) => {
-                bail!("Input {name:?} is not a spike input; --input replaces spike inputs only.")
-            }
             None => bail!(
                 "No input named {name:?} in this config; inputs are {:?}",
                 inputs.keys().collect::<Vec<_>>()
+            ),
+            // Reachable when the config switched the input off, since a disabled
+            // untranslatable input is allowed through the check.
+            Some(raw::InputEntry::Unknown(other)) => bail!(
+                "Input {name:?} has input_type {:?}, which cantata cannot read; --input replaces \
+                 spike inputs only.",
+                other.input_type
+            ),
+            Some(raw::InputEntry::Known(raw::Input::Spikes { input_file, .. })) => {
+                *input_file = vec![path]
+            }
+            Some(other) => bail!(
+                "Input {name:?} is not a spike input (its input_type is {:?}); --input replaces \
+                 spike inputs only.",
+                other.input_type()
             ),
         }
     }

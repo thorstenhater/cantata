@@ -272,59 +272,190 @@ pub enum Input {
     },
 }
 
-/// The `input_type` values cantata can translate today (W1.4). Everything else
-/// still *parses* — one unusable input must not void a file whose remaining
-/// inputs are translatable — and is then refused by name rather than dropped.
-pub const TRANSLATED_INPUT_TYPES: [&str; 2] = ["current_clamp", "spikes"];
+/// One entry of the config's `inputs` map: either an `input_type` cantata has fields
+/// for, or a tag it has never read (W1.3).
+///
+/// The unknown case exists because a tag cantata does not know used to abort the parse of
+/// the *whole* file, which cost a config its other inputs
+/// (`bio_450cells_replay/config.w_extern.json` holds a perfectly translatable `spikes`
+/// input next to its `replay_spikes`) — and the message was serde's
+/// `unknown variant \`replay_spikes\`, expected one of ...`, advertising `csv`, `nwb`,
+/// `lfp` and `movie` as if cantata translated them.
+///
+/// Serde cannot express this in one derive: `#[serde(other)]` is unit-only, so it would
+/// discard the tag that the refusal has to print. The deserializer below therefore peeks
+/// `input_type` and only then picks a path, which keeps the derived path for a *known*
+/// tag — so a malformed known input still reports serde's own complaint about the field,
+/// with the type named in front of it and the byte offset kept: reading a config from text
+/// measured `an input of type "lfp": invalid type: string …, expected struct Waveform at
+/// line 36 column 3`, where a peeked value alone would have no position to report.
+#[derive(Debug)]
+pub enum InputEntry {
+    Known(Input),
+    Unknown(OtherInput),
+}
 
-impl Input {
-    /// The `input_type` tag as the config spells it.
-    pub fn input_type(&self) -> &'static str {
+/// What cantata can still use from an input whose `input_type` it does not know.
+///
+/// `enabled` is the key that changes the answer: an untranslatable input the config has
+/// switched off is skipped, not refused.
+#[derive(Debug, Deserialize)]
+pub struct OtherInput {
+    /// The `input_type` as the config spells it.
+    pub input_type: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+impl OtherInput {
+    /// Why cantata cannot read this input, said in terms of what the tag means.
+    ///
+    /// Both spellings that occur upstream are bmtk's own and are in no spec, so a user
+    /// cannot look them up; naming the reader each one selects is the useful half of the
+    /// message. The tag itself is not repeated here — the refusal prints it.
+    fn reason(&self) -> String {
+        match self.input_type.as_str() {
+            "allen" => "bmtk spells `nwb` this way: both select the same reader, which plays a \
+                        current waveform recorded in an Allen ephys NWB sweep into the cell. A \
+                        played waveform is not the step current cantata writes, and cantata \
+                        reads neither"
+                .to_owned(),
+            "replay_spikes" => "replays a previous run's spike file through an edge population \
+                                named inside the input, which cantata cannot translate because an \
+                                input cannot contribute edges to the network"
+                .to_owned(),
+            _ => "cantata has no reader for this input_type".to_owned(),
+        }
+    }
+}
+
+/// The `input_type` tags [`Input`] has fields for. Beside the enum so it cannot drift:
+/// a tag on this list is read by `Input`'s own derive.
+const KNOWN_INPUT_TYPES: [&str; 7] = [
+    "current_clamp",
+    "spikes",
+    "lfp",
+    "csv",
+    "nwb",
+    "syn_activity",
+    "movie",
+];
+
+impl<'de> Deserialize<'de> for InputEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let entry = Value::deserialize(d)?;
+        let tag = match entry.get("input_type") {
+            Some(Value::String(tag)) => tag.clone(),
+            Some(other) => {
+                return Err(D::Error::custom(format!(
+                    "an input's `input_type` must be a string, is {other}"
+                )));
+            }
+            None => return Err(D::Error::custom("an input needs an `input_type`")),
+        };
+        if KNOWN_INPUT_TYPES.contains(&tag.as_str()) {
+            // The map key is not visible to a value's deserializer, so this names the tag:
+            // `an input of type "lfp"`, not `input "stim"`.
+            return serde_json::from_value::<Input>(entry)
+                .map_err(|e| D::Error::custom(format!("an input of type {tag:?}: {e}")))
+                .map(InputEntry::Known);
+        }
+        let enabled = match entry.get("enabled") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(other) => {
+                return Err(D::Error::custom(format!(
+                    "an input of type {tag:?}: `enabled` must be true or false, is {other}"
+                )));
+            }
+        };
+        Ok(InputEntry::Unknown(OtherInput {
+            input_type: tag,
+            enabled,
+        }))
+    }
+}
+
+impl InputEntry {
+    /// The `input_type` tag as the config spells it — for an unknown tag, the spelling
+    /// the config used, not something cantata invented for it (W1.3).
+    pub fn input_type(&self) -> &str {
         match self {
-            Input::CurrentClamp { .. } => "current_clamp",
-            Input::Spikes { .. } => "spikes",
-            Input::LFP { .. } => "lfp",
-            Input::CSV { .. } => "csv",
-            Input::NWB { .. } => "nwb",
-            Input::SynActivity { .. } => "syn_activity",
-            Input::Movie { .. } => "movie",
+            InputEntry::Known(Input::CurrentClamp { .. }) => "current_clamp",
+            InputEntry::Known(Input::Spikes { .. }) => "spikes",
+            InputEntry::Known(Input::LFP { .. }) => "lfp",
+            InputEntry::Known(Input::CSV { .. }) => "csv",
+            InputEntry::Known(Input::NWB { .. }) => "nwb",
+            InputEntry::Known(Input::SynActivity { .. }) => "syn_activity",
+            InputEntry::Known(Input::Movie { .. }) => "movie",
+            InputEntry::Unknown(other) => &other.input_type,
         }
     }
 
     /// `enabled`, which only `current_clamp` documents but every input accepts.
     pub fn is_enabled(&self) -> bool {
         match self {
-            Input::CurrentClamp { enabled, .. }
-            | Input::LFP { enabled, .. }
-            | Input::CSV { enabled, .. }
-            | Input::NWB { enabled, .. }
-            | Input::SynActivity { enabled, .. }
-            | Input::Movie { enabled, .. } => *enabled,
-            // A spike input with no file does nothing, and `spikes` is read on a
-            // path of its own; there is no `enabled` to ask.
-            Input::Spikes { .. } => true,
+            InputEntry::Known(input) => match input {
+                Input::CurrentClamp { enabled, .. }
+                | Input::LFP { enabled, .. }
+                | Input::CSV { enabled, .. }
+                | Input::NWB { enabled, .. }
+                | Input::SynActivity { enabled, .. }
+                | Input::Movie { enabled, .. } => *enabled,
+                // A spike input with no file does nothing, and `spikes` is read on a
+                // path of its own; there is no `enabled` to ask.
+                Input::Spikes { .. } => true,
+            },
+            InputEntry::Unknown(other) => other.enabled,
         }
     }
 
     /// `Some(reason)` when nothing in the translation reads this input, `None`
-    /// when it is one of [`TRANSLATED_INPUT_TYPES`] (W1.4).
-    pub fn unsupported(&self) -> Option<&'static str> {
+    /// when it is one of [`TRANSLATED_INPUT_TYPES`] (W1.4). The reason for a tag
+    /// cantata has never read comes from the config's own spelling (W1.3), which is
+    /// why this is a `String` and not a `&'static str`.
+    pub fn unsupported(&self) -> Option<String> {
         match self {
-            Input::CurrentClamp { .. } | Input::Spikes { .. } => None,
-            Input::LFP { .. } => Some(
+            InputEntry::Unknown(other) => Some(other.reason()),
+            InputEntry::Known(Input::CurrentClamp { .. })
+            | InputEntry::Known(Input::Spikes { .. }) => None,
+            InputEntry::Known(Input::LFP { .. }) => Some(
                 "extracellular stimulation needs a transfer resistance per target, which cantata \
-                 does not compute",
+                 does not compute"
+                    .to_owned(),
             ),
-            Input::CSV { .. } => Some(
+            InputEntry::Known(Input::CSV { .. }) => Some(
                 "rate-driven input has to become a spike generator, which cantata does not build \
-                 (see W1.17)",
+                 (see W1.17)"
+                    .to_owned(),
             ),
-            Input::NWB { .. } => Some("NWB sweep protocols are not read"),
-            Input::SynActivity { .. } => Some("direct synaptic-activity input is not read"),
-            Input::Movie { .. } => Some("image-driven input is not read"),
+            InputEntry::Known(Input::NWB { .. }) => {
+                Some("NWB sweep protocols are not read".to_owned())
+            }
+            InputEntry::Known(Input::SynActivity { .. }) => {
+                Some("direct synaptic-activity input is not read".to_owned())
+            }
+            InputEntry::Known(Input::Movie { .. }) => {
+                Some("image-driven input is not read".to_owned())
+            }
+        }
+    }
+
+    /// The input, when cantata knows how to read it. Every reader in the build goes
+    /// through this, so an unknown tag cannot reach a translation by accident.
+    pub fn input(&self) -> Option<&Input> {
+        match self {
+            InputEntry::Known(input) => Some(input),
+            InputEntry::Unknown(_) => None,
         }
     }
 }
+
+/// The `input_type` values cantata can translate today (W1.4). Everything else
+/// still *parses* — one unusable input must not void a file whose remaining
+/// inputs are translatable — and is then refused by name rather than dropped.
+pub const TRANSLATED_INPUT_TYPES: [&str; 2] = ["current_clamp", "spikes"];
 
 /// Refuse every enabled input cantata cannot translate, naming each one, the
 /// reason, and what *is* translated (W1.4, gate A2).
@@ -390,7 +521,18 @@ impl Input {
     }
 }
 
-pub type Inputs = Map<String, Input>;
+impl InputEntry {
+    /// An input cantata cannot read has no paths to resolve, and none are invented for
+    /// it: the config is refused before anything looks at them.
+    fn resolve_manifest(&mut self, manifest: &Manifest, base: &Path) -> Result<()> {
+        match self {
+            InputEntry::Known(input) => input.resolve_manifest(manifest, base),
+            InputEntry::Unknown(_) => Ok(()),
+        }
+    }
+}
+
+pub type Inputs = Map<String, InputEntry>;
 
 /// Sort spikes by...
 #[derive(Debug, Deserialize, Serialize, Default)]
@@ -509,7 +651,7 @@ pub struct Report {
     // ...
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SimulationRaw {
     #[serde(default)]
@@ -650,10 +792,12 @@ mod tests {
     //!
     //! W1.4 is the policy half: `csv`, `nwb`, `lfp`, `syn_activity` and `movie`
     //! parsed fine and were then never read, so a build silently produced a raster
-    //! from less stimulus than the config asked for (§5.2 gate A2). The id of each
-    //! test is the id of the work item it guards. Like the §5.1 tests, these build
-    //! their config fragments as JSON rather than as Rust values, so they exercise
-    //! the wire format.
+    //! from less stimulus than the config asked for (§5.2 gate A2). W1.3 is the
+    //! parsing half underneath it: a tag cantata has never read used to abort the
+    //! parse of the whole file, so these tests also pin that the file survives and the
+    //! tag reaches the refusal as the config spelled it. The id of each test is the id
+    //! of the work item it guards. Like the §5.1 tests, these build their config
+    //! fragments as JSON rather than as Rust values, so they exercise the wire format.
 
     use super::*;
     use serde_json::json;
@@ -799,6 +943,10 @@ mod tests {
     /// `Movie`/`movie` and `SynActivity`/`syn_activity` are the two that fail
     /// silently if a `serde(rename)` is dropped: the variant still compiles, and the
     /// config simply stops parsing.
+    ///
+    /// The `Known` assert is W1.3's guard on `KNOWN_INPUT_TYPES`: a tag dropped from that
+    /// list would still report its own spelling through `Unknown`, so the tag check alone
+    /// cannot see the drift — only the variant it lands in can.
     #[test]
     fn w1_4_the_tag_of_every_variant_is_what_the_config_spells() {
         let mut cases = untranslatable_cases();
@@ -811,6 +959,161 @@ mod tests {
                 tag,
                 "the input_type tag of {tag} drifted"
             );
+            assert!(
+                matches!(inputs["x"], InputEntry::Known(_)),
+                "{tag}: a tag `Input` has fields for must not read as Unknown — add it to \
+                 KNOWN_INPUT_TYPES"
+            );
+        }
+    }
+
+    /// The two `input_type` values the upstream examples use that no spec names, copied
+    /// as their configs spell them — bmtk's `bio_all_active_sweep` and
+    /// `bio_450cells_replay` respectively.
+    fn unknown_cases() -> Vec<(&'static str, Value)> {
+        vec![
+            (
+                "allen",
+                json!({"module": "IClamp", "input_type": "allen", "node_set": "all",
+                       "file": "${INPUT_DIR}/488683423_ephys.nwb", "sweep_id": 35}),
+            ),
+            (
+                "replay_spikes",
+                json!({"input_type": "replay_spikes", "module": "replay",
+                       "spikes_file": "$PREV_RESULTS_DIR/spikes.h5",
+                       "source_node_set": {"population": "internal",
+                                           "model_name": ["Rorb", "Scnn1a", "Nr5a1"]},
+                       "target_node_set": {"population": "internal", "model_name": "Scnn1a",
+                                           "model_type": "biophysical"},
+                       "edges": {"edges_file": "$NETWORK_DIR/internal_internal_edges.h5",
+                                 "edge_types_file":
+                                     "$NETWORK_DIR/internal_internal_edge_types.csv"}}),
+            ),
+        ]
+    }
+
+    /// W1.3: an `input_type` cantata has never read must not void the file it sits in.
+    ///
+    /// The corpus case that matters is `bio_450cells_replay/config.w_extern.json`, which
+    /// pairs a `replay_spikes` with a translatable sonata `spikes` input: the unknown tag
+    /// aborted the whole parse, so the readable input was never even looked at.
+    #[test]
+    fn w1_3_an_unknown_input_type_does_not_void_the_file() {
+        for (tag, body) in unknown_cases() {
+            let inputs = inputs(&[("clamp", current_clamp()), ("offender", body)]);
+            assert!(
+                matches!(
+                    inputs["clamp"],
+                    InputEntry::Known(Input::CurrentClamp { .. })
+                ),
+                "{tag}: the translatable input in the same file must survive: {:?}",
+                inputs["clamp"]
+            );
+            match &inputs["offender"] {
+                InputEntry::Unknown(other) => assert_eq!(
+                    other.input_type, tag,
+                    "the config's own spelling must be kept, not invented over"
+                ),
+                other => panic!("{tag}: must parse as Unknown, got {other:?}"),
+            }
+            assert_eq!(inputs["offender"].input_type(), tag);
+            assert!(
+                inputs["offender"].input().is_none(),
+                "{tag}: an input cantata cannot read must not reach a translation"
+            );
+        }
+    }
+
+    /// W1.3: the refusal says what the tag *means*, because neither spelling is in the
+    /// SONATA spec or in pySONATA — a user cannot look one up.
+    #[test]
+    fn w1_3_unknown_tags_are_refused_with_what_they_mean() {
+        for (tag, body) in unknown_cases() {
+            let meaning = match tag {
+                "allen" => "bmtk spells `nwb`",
+                "replay_spikes" => "edge population",
+                other => other,
+            };
+            let err = check_translatable(&inputs(&[("offender", body)]))
+                .expect_err(&format!("{tag} must not be accepted silently"));
+            let msg = err.to_string();
+            for needle in ["offender", tag, meaning, "enabled"] {
+                assert!(
+                    msg.contains(needle),
+                    "{tag}: the refusal must contain {needle:?}: {msg}"
+                );
+            }
+            for ok in TRANSLATED_INPUT_TYPES {
+                assert!(
+                    msg.contains(ok),
+                    "{tag}: must list {ok} as translated: {msg}"
+                );
+            }
+        }
+    }
+
+    /// W1.3: `enabled: false` is the way out for an unknown tag too. Without it the
+    /// escape hatch W1.4 offers would be unreachable for exactly the configs W1.3 fixes,
+    /// because they could not be parsed to have it read.
+    #[test]
+    fn w1_3_disabled_unknown_input_is_skipped() {
+        for (tag, mut body) in unknown_cases() {
+            body.as_object_mut()
+                .unwrap()
+                .insert("enabled".into(), json!(false));
+            check_translatable(&inputs(&[("offender", body)])).unwrap_or_else(|e| {
+                panic!("{tag} with enabled=false must be skipped, got {e}");
+            });
+        }
+    }
+
+    /// W1.3 (the trade pinned): a *known* tag is still read by `Input`'s derive, so a
+    /// malformed field keeps serde's own complaint about that field — and when the config
+    /// is read from text, its byte offset too, which a peeked value alone could not give.
+    ///
+    /// This is the shape `bio_comsol/config_comsol_1c.json` hits in the corpus.
+    #[test]
+    fn w1_3_a_malformed_known_input_still_names_its_field() {
+        let text = r#"{"stim": {"input_type": "lfp", "module": "osc", "node_set": "cells",
+                               "positions_file": "p.h5", "mesh_files_dir": "meshes",
+                               "resistance": 1.0,
+                               "waveform": "$STIM_DIR/waveform.csv"}}"#;
+        let err = serde_json::from_str::<Inputs>(text)
+            .expect_err("a waveform spelled as a string must not parse")
+            .to_string();
+        assert!(
+            err.contains("an input of type \"lfp\""),
+            "the complaint must say which input type was being read: {err}"
+        );
+        assert!(
+            err.contains("expected struct Waveform"),
+            "the complaint must keep serde's word about the field: {err}"
+        );
+        assert!(
+            err.contains("at line"),
+            "the complaint must keep the position, which is why a known tag is still read \
+             by the derive: {err}"
+        );
+    }
+
+    /// W1.3: an entry that does not name a tag at all is an error, not a silently
+    /// unknown input — there would be nothing to refuse by name.
+    #[test]
+    fn w1_3_an_input_without_a_string_input_type_is_an_error() {
+        for (body, needle) in [
+            (
+                json!({"module": "IClamp"}),
+                "an input needs an `input_type`",
+            ),
+            (
+                json!({"input_type": 3, "module": "IClamp"}),
+                "must be a string",
+            ),
+        ] {
+            let err = serde_json::from_value::<Inputs>(json!({"stim": body}))
+                .expect_err("an untagged input must not parse")
+                .to_string();
+            assert!(err.contains(needle), "{needle} is missing from: {err}");
         }
     }
 }

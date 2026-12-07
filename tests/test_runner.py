@@ -253,25 +253,31 @@ def test_chunk_weight_uses_expansion(pure):
     assert pure["chunk_weight"](sc) == 4096 * pure["EXPANSION"]
 
 
-# ------------------------------------------------------- spike-chunk filter --
+# --------------------------------------------------------- spike-chunk reads --
 
 
 def test_load_spike_chunk_missing_file_is_silence(pure):
     """PY-3. A chunk file that isn't there is an all-silent interval, not an error."""
-    sc = pure["load_spike_chunk"]("/nonexistent-bundle", 7, [2, 2])
+    sc = pure["load_spike_chunk"]("/nonexistent-bundle", 7)
     assert dict(sc) == {} and sc.file_bytes == 0
 
 
-def test_load_spike_chunk_drops_foreign_gids(pure, tmp_path, capsys):
-    """PY-3. gids that are not source cells in *this* bundle are dropped, loudly."""
-    kinds = [2, 0, 2]  # KIND_SOURCE, KIND_CABLE, KIND_SOURCE
-    payload = {"gid_to_vrt": {0: [1.0], 1: [2.0], 2: [3.0], 9: [4.0]}}
+def test_load_spike_chunk_takes_the_set_as_written(pure, tmp_path, capsys):
+    """PY-3. What the set holds is what the run gets, with no per-chunk audit.
+
+    `spike_gids` (src/gen.rs) refuses a target that is not a source cell before a set is
+    ever written, so a per-chunk filter could only ever fire on a set borrowed from a
+    *different* bundle through `--spike-dir`. That is a binding question, and answering it
+    per chunk meant re-checking every honestly exported chunk: the filter and the warning
+    it printed are gone. The borrowed case is what WP4's item covers -- a digest of the
+    bundle's kinds in the set's manifest, compared once when the set is opened.
+    """
+    payload = {"gid_to_vrt": {0: [1.0], 1: [2.0], 9: [4.0]}}
     (tmp_path / "chunk-0.cbor").write_bytes(cbor2.dumps(payload))
-    sc = pure["load_spike_chunk"](tmp_path, 0, kinds)
-    assert sorted(sc) == [0, 2]  # gid 1 is cable, gid 9 unknown to this bundle
+    sc = pure["load_spike_chunk"](tmp_path, 0)
+    assert sorted(sc) == [0, 1, 9]
     assert sc.file_bytes == (tmp_path / "chunk-0.cbor").stat().st_size
-    warn = capsys.readouterr().out
-    assert "[WARN] spike chunk 0" in warn and "dropped 2 gids" in warn
+    assert capsys.readouterr().out == "", "reading a chunk must not print"
 
 
 # ------------------------------------------------------------- null reads ----
@@ -304,27 +310,31 @@ def test_readers_name_the_key_they_rejected(pure):
 def test_report_name_follows_the_bundle(pure):
     """PY-9. Output is grouped by the declared report name, else positionally."""
     assert pure["report_name"]([{"name": "membrane_potential"}], 0) == ("membrane_potential")
-    assert pure["report_name"]([{"name": None}], 0) == "report-0"
-    assert pure["report_name"]([], 7) == "report-7"  # bundle predates the table
-    assert pure["report_name"]([{}], 0) == "report-0"
+    # `name` is a String in the writer (ReportInfo), so an empty key is the only
+    # nameless case a bundle can carry. A tag beyond the table is not a case at all:
+    # the table is required where the format is checked.
+    assert pure["report_name"]([{"name": ""}], 0) == "report-0"
 
 
 def test_report_schedule_uses_declared_window(pure):
-    """PY-13. start/stop/dt come from the report, dt never below the solver step."""
+    """PY-13. start/stop/dt come from the report, dt never below the solver step.
+
+    All three keys are present in every entry: `read_reports` resolves an omitted
+    one at build time, so the runner reads them, it does not default them.
+    """
     reports = [
         {"start": 100.0, "stop": 200.0, "dt": 0.05},
-        {"start": 0.0, "stop": 50.0},
-        {"start": 500.0, "stop": 100.0},  # empty window
+        {"start": 0.0, "stop": 50.0, "dt": 0.1},
+        {"start": 500.0, "stop": 100.0, "dt": 0.1},  # empty window
     ]
     assert pure["report_schedule"](reports, 0, 1000.0, 0.1) == (100.0, 200.0, 0.1)
     assert pure["report_schedule"](reports, 1, 1000.0, 0.1) == (0.0, 50.0, 0.1)
     assert pure["report_schedule"](reports, 2, 1000.0, 0.1) == (0.0, 1000.0, 0.1)
-    assert pure["report_schedule"]([], 0, 1000.0, 0.1) == (0.0, 1000.0, 0.1)
 
 
 def test_empty_sampling_window_is_reported(pure, capsys):
     """PY-13. The fallback is visible; a silently-empty trace is a lost report."""
-    pure["report_schedule"]([{"start": 500.0, "stop": 100.0}], 0, 1000.0, 0.1)
+    pure["report_schedule"]([{"start": 500.0, "stop": 100.0, "dt": 0.1}], 0, 1000.0, 0.1)
     assert "empty window [500.0, 100.0]" in capsys.readouterr().out
 
 
@@ -557,11 +567,13 @@ def test_the_two_probe_tables_name_the_same_variables(pure):
 
 
 def test_no_probe_is_guessed_from_its_suffix_and_none_are_skipped(script_text):
-    """W1.7 (guard): the runner looks names up and raises on the rest.
+    """W1.7 (guard): the runner looks names up; the writer refuses the rest.
 
     `[UNSUPPORTED] Skipping cable probe` is the silent drop this item exists to
     remove: the run went on, the report wrote nothing, and one line on stderr was
-    all anyone saw. 17 `V_m` reports in the corpus were lost that way.
+    all anyone saw. 17 `V_m` reports in the corpus were lost that way. The refusal
+    is now `parse_probe`'s job at build time, so what is pinned here is that the
+    runner never went back to guessing, and never went back to printing.
     """
     start = script_text.index("def probes(self")
     body = script_text[start : script_text.index("\n    def ", start)]
@@ -570,22 +582,25 @@ def test_no_probe_is_guessed_from_its_suffix_and_none_are_skipped(script_text):
     assert "elif var in INT_CONC_IONS:" in body and "elif var in EXT_CONC_IONS:" in body
     assert "var[:-1]" not in script_text, "the ion is looked up, not sliced off"
     assert "[UNSUPPORTED]" not in script_text, "a skipped probe must not come back as a print"
-    assert "raise RuntimeError" in body, "an unknown variable must stop the run"
 
 
-def test_a_probe_must_match_the_kind_of_the_cell_it_lands_on(script_text):
-    """W1.7 (guard): the runner refuses a probe it cannot place on the cell it got.
+def test_the_probe_dispatch_reads_the_bundle_and_does_not_audit_it(script_text):
+    """W1.7/W1.18 (guard): a check belongs at build, so the runner must not repeat it.
 
-    `cantata build` already refuses those pairings, so these two raises are for a
-    stale or hand-written bundle. They are still the point: the locset is built from
-    the *cell kind* and not from the probe, so a whole-cell probe on a cable cell used
-    to interpolate `(region "None")` and a section list on a LIF cell was dropped
-    while the report went out as if it had been sampled.
+    `parse_probe` (src/sim.rs) is the only source of a variable name, and
+    `check_probe_matches_cells` refuses a probe whose shape the cell in front of it cannot
+    answer -- a spike source gets no probe at all. The runner's twin raises went in with
+    the check they made redundant and are now gone: they could only fire on a stale or
+    hand-written bundle, and staleness is closed once when a bundle is opened (WP4's build
+    stamp), not once per probe per cell. The locset is still built from the cell kind,
+    which is precisely why the build-side pairing is what has to stay right.
     """
     start = script_text.index("def probes(self")
     body = script_text[start : script_text.index("\n    def ", start)]
-    assert "if kind == A.cell_kind.cable and loc is None:" in body
-    assert "if kind == A.cell_kind.lif and loc is not None:" in body
-    # The guard has to come first: after the f-string there is no missing location
-    # left to detect, only a region named None on its way to Arbor.
-    assert body.index("carries no location") < body.index('(region "{loc}")')
+    for gone in (
+        "carries no location",
+        "has no compartments to name",
+        "not implemented",
+    ):
+        assert gone not in body, f"{gone!r} re-checks what the writer already refused"
+    assert "check_probe_matches_cells" in body, "say where the pairing is enforced instead"

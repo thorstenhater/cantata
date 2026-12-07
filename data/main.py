@@ -237,8 +237,8 @@ class SpikeChunk(dict):
         self.file_bytes = 0
 
 
-def load_spike_chunk(dirpath, idx, kinds):
-    """Read <dirpath>/chunk-{idx}.cbor, dropping non-source gids."""
+def load_spike_chunk(dirpath, idx):
+    """Read <dirpath>/chunk-{idx}.cbor."""
     path = Path(dirpath) / f"chunk-{idx}.cbor"
     if not path.exists():
         return SpikeChunk()
@@ -246,16 +246,6 @@ def load_spike_chunk(dirpath, idx, kinds):
         data = load_data(fd, read_size=1048576)
     sc = SpikeChunk(data["gid_to_vrt"])
     sc.file_bytes = os.path.getsize(path)
-    # A set is exported against this bundle, so a gid that is not a source cell
-    # means set/bundle mixup or an edited file. Losing those spikes must not be
-    # silent.
-    bad = [gid for gid in sc if gid >= len(kinds) or kinds[gid] != KIND_SOURCE]
-    for gid in bad:
-        del sc[gid]
-    if bad:
-        print(
-            f"[WARN] spike chunk {idx}: dropped {len(bad)} gids (e.g. {bad[:5]}) that are not source cells in this bundle"
-        )
     return sc
 
 
@@ -391,29 +381,25 @@ EXT_CONC_IONS = {"cao": "ca", "nao": "na", "ko": "k"}
 def report_name(reports, ix):
     """Directory name of probe tag `ix`, which indexes the bundle's report table.
 
-    A tag beyond the table means a bundle written before `cantata build` recorded
-    schedules (format 2 predates up-sampling); say so with a positional name
-    rather than inventing a report.
+    The table is required where the format is checked, and a tag is the table index the
+    writer put in the chunk, so a tag always names an entry. An empty *name* still falls
+    back to position, because a report may legitimately be keyed on nothing else.
     """
-    if ix < len(reports):
-        return reports[ix].get("name") or f"report-{ix}"
-    return f"report-{ix}"
+    return reports[ix]["name"] or f"report-{ix}"
 
 
 def report_schedule(reports, ix, t_stop, sim_dt):
     """(start, stop, dt) [ms] for probe tag `ix`, clamped to the run window.
 
-    Declared values win. Beyond the table, fall back to the whole run at the
-    simulation step: that is the schedule the runner can justify, as opposed to
-    one it makes up.
+    The bundle's table is already resolved: `read_reports` (src/sim.rs) fills in
+    an omitted start/stop/dt with 0, the run's end, and the simulation step, so
+    the three keys are always there and re-defaulting them here would be the
+    same default applied twice, in two languages.
     """
-    if ix < len(reports):
-        rep = reports[ix]
-        start = float(rep.get("start", 0.0))
-        stop = float(rep.get("stop", t_stop))
-        dt = float(rep.get("dt", sim_dt))
-    else:
-        start, stop, dt = 0.0, t_stop, sim_dt
+    rep = reports[ix]
+    start = float(rep["start"])
+    stop = float(rep["stop"])
+    dt = float(rep["dt"])
     if stop <= start:
         print(
             f"[WARN] report {ix} samples in the empty window [{start}, {stop}]; using the whole run"
@@ -741,18 +727,25 @@ class recipe(A.recipe):
         self.chunk_size = read_int(data, "chunk_size")
         self.kinds = read_array(data, "kinds")
 
-        # Probe tags index this table to find their schedule. Bundles written
-        # before up-sampling was wired have no key at all, which falls back to
-        # "sample like the simulation runs" instead of an assertion.
-        self.reports = data.get("reports") or []
-        assert isinstance(self.reports, list)
+        # Probe tags index this table to find a schedule and an output name. It belongs to
+        # format 2: a bundle written before up-sampling was wired carries the same format
+        # number and no key, so its absence is refused once here instead of every lookup
+        # guessing what a tag beyond the table means. An *empty* table is normal -- that
+        # is a config which declares no reports.
+        if "reports" not in data:
+            raise SystemExit(
+                "[ERROR] dat/sim.cbor carries no `reports` table; this cantata writes one, "
+                "and the runner reads a probe's schedule and output name from it. Rebuild "
+                "the bundle."
+            )
+        self.reports = data["reports"]
 
         # Which spikes do we run with? A spike set replaces *all* virtual
         # schedules of this bundle, so it is bound to its (size, chunk_size).
         self.spike_set, spike_dir, entry = resolve_spike_set(
             here,
-            data.get("spike_chunk_dir", "spikes"),
-            data.get("default_spike_set", ""),
+            data["spike_chunk_dir"],
+            data["default_spike_set"],
             want_spike_set,
             want_spike_dir,
         )
@@ -805,12 +798,10 @@ class recipe(A.recipe):
         # interval, decoded once, shared between the building threads. keep=1:
         # access is per-gid, so pinning a chunk buys nothing, and the budget is
         # just the eviction safety valve for huge sets.
-        kinds = self.kinds
-
         def build_spike_chunk(idx):
             if spike_dir is None:
                 return SpikeChunk()
-            sc = load_spike_chunk(spike_dir, idx, kinds)
+            sc = load_spike_chunk(spike_dir, idx)
             with self._spike_lock:
                 if sc.file_bytes:
                     self.spike_chunks += 1
@@ -847,27 +838,16 @@ class recipe(A.recipe):
         return report_name(self.reports, ix)
 
     def probes(self, gid):
+        # What a bundle may carry is decided at build time, not here: `parse_probe`
+        # (src/sim.rs) is the only source of a variable name, `check_probe_matches_cells`
+        # pairs each probe shape with the cell kind that can answer it, and a spike source
+        # is refused a probe outright. So this reads the writer's output; it does not
+        # audit it. A bundle from elsewhere is what WP4's build stamp is for.
         res = []
         chunk = _get_chunk(gid, self.chunk_size)
         if gid in chunk.gid_to_prb:
             kind = self.cell_kind(gid)
             for loc, var, tag in chunk.gid_to_prb[gid]:
-                # A probe must be able to sample the cell it landed on. `cantata build`
-                # refuses the mismatched pairings (sim.rs:check_probe_matches_cells); the
-                # runner is where a stale or hand-written bundle would turn them into a
-                # locset that does not exist, or a section list quietly ignored.
-                if kind == A.cell_kind.cable and loc is None:
-                    raise RuntimeError(
-                        f"Probe var={var!r} on gid={gid} carries no location, but the cell "
-                        "is a cable cell, which has no whole-cell reading. Either the bundle "
-                        "is stale or it was written by hand; rebuild it with cantata."
-                    )
-                if kind == A.cell_kind.lif and loc is not None:
-                    raise RuntimeError(
-                        f"Probe var={var!r} on gid={gid} names section {loc!r}, but the cell "
-                        "is a LIF cell, which has no compartments to name. Either the bundle "
-                        "is stale or it was written by hand; rebuild it with cantata."
-                    )
                 tag = f"probe-{tag}"
                 if kind == A.cell_kind.cable:
                     loc = f'(on-components 0.5 (region "{loc}"))'
@@ -881,23 +861,11 @@ class recipe(A.recipe):
                         res.append(
                             A.cable_probe_ion_ext_concentration(loc, EXT_CONC_IONS[var], tag)
                         )
-                    else:
-                        # Unreachable for a bundle `cantata build` wrote: the writer
-                        # refuses a variable it cannot name. Raise rather than print,
-                        # because a report that silently loses a probe is the failure
-                        # this whole pass exists to remove.
-                        raise RuntimeError(
-                            f"Probing var={var!r} is not implemented: a bundle carries "
-                            f"'voltage' or one of {sorted(INT_CONC_IONS)} (internal) or "
-                            f"{sorted(EXT_CONC_IONS)} (external)."
-                        )
                 elif kind == A.cell_kind.lif:
-                    if var == "voltage":
-                        res.append(A.lif_probe_voltage(tag))
-                    else:
-                        raise RuntimeError(f"Probing var={var} not yet implemented")
-                else:
-                    raise RuntimeError(f"Probing cell of kind={kind} not implemented")
+                    # The whole-cell variant, which is what a report with no `sections` on
+                    # a compartment-less cell means; the build check keeps it off cable
+                    # cells, where it has no reading.
+                    res.append(A.lif_probe_voltage(tag))
         return res
 
     def make_cable_cell(self, gid):
@@ -1165,13 +1133,9 @@ if want_reports:
     sampled = set()
     for gid, ix, var in sorted(names):
         addr = (gid, f"probe-{ix}")
+        # A probe over several locations is one probeset with one set of
+        # samples: the chunk lists it once per location, sampling it once.
         if addr in handles:
-            # A probe over several locations is one probeset with one set of
-            # samples: the chunk lists it once per location, sampling it once.
-            continue
-        # probes() skips variables it cannot build; metadata is empty for a
-        # probeset Arbor never registered, and sampling one yields nothing.
-        if not sim.probe_metadata(addr):
             continue
         start, stop, dt = rec.schedule_of(ix)
         handles[addr] = (
