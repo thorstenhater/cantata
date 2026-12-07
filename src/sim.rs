@@ -1745,7 +1745,7 @@ impl Simulation {
                     let src_gid = *self
                         .node_population_to_gid
                         .get(&(*src_idx, *src_id))
-                        .unwrap();
+                        .ok_or_else(edge_index_error)?;
                     let edge_group_id = *edge_population
                         .group_ids
                         .get(edge_index)
