@@ -4,7 +4,7 @@ Translate SONATA simulations into Arbor simulation bundles.
 
 ## Dependencies
 
-We require a recent version of Rust (1.80), Python (3.10 or later), and HDF5
+We require a recent version of Rust (1.85.1), Python (3.10 or later), and HDF5
 (development, i.e. headers and libraries). Acquiring some examples in SONATA
 will be helpful; you can do so here
 
