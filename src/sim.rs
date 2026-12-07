@@ -586,8 +586,6 @@ fn group_floats(
     what: &str,
     expected_size: usize,
 ) -> Result<Option<Vec<f32>>> {
-    use hdf5_metno::types::TypeDescriptor::*;
-    use hdf5_metno::types::*;
     let Ok(ds) = group.dataset(dataset) else {
         return Ok(None);
     };
@@ -604,36 +602,8 @@ fn group_floats(
         );
         return Ok(None);
     }
-    let dtype = ds.dtype()?.to_descriptor();
-    let inner = match dtype {
-        Ok(FixedArray(inner, _)) => *inner,
-        Ok(VarLenArray(inner)) => *inner,
-        Ok(inner) => inner,
-        _ => bail!("Edge attribute '{what}' must be 1d float array dtype={dtype:?}."),
-    };
-    match inner {
-        Float(FloatSize::U4) => {
-            let arr = ds.read_1d::<f32>()?;
-            if arr.len() != expected_size {
-                bail!(
-                    "Attribute f32 '{what}' must have size {expected_size}, have {}.",
-                    arr.len()
-                );
-            }
-            Ok(Some(arr.to_vec()))
-        }
-        Float(FloatSize::U8) => {
-            let arr = ds.read_1d::<f64>()?;
-            if arr.len() != expected_size {
-                bail!(
-                    "Attribute f64 '{what}' must have size {expected_size}, have {}.",
-                    arr.len()
-                );
-            }
-            Ok(Some(arr.iter().map(|x| *x as f32).collect()))
-        }
-        _ => bail!("Unexpected array type {:?} for '{what}'", inner),
-    }
+    let arr = get_float_array::<f32>(&ds, expected_size)?;
+    Ok(Some(arr))
 }
 
 /// One required per-edge value: is it present, and if not, where it should have

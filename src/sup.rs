@@ -114,9 +114,25 @@ where
     }
 }
 
-fn get_float_array<T>(ds: &hdf5::Dataset, expected_size: usize) -> Result<Vec<T>>
+pub trait IsFloat {
+    fn float(x: f32) -> Self;
+    fn double(x: f64) -> Self;
+}
+
+impl IsFloat for f64 {
+    fn float(x: f32) -> f64 { x as f64 }
+    fn double(x: f64) -> f64 { x as f64 }
+}
+
+
+impl IsFloat for f32 {
+    fn float(x: f32) -> f32 { x as f32 }
+    fn double(x: f64) -> f32 { x as f32 }
+}
+
+pub fn get_float_array<T>(ds: &hdf5::Dataset, expected_size: usize) -> Result<Vec<T>>
 where
-    T: hdf5::H5Type + Clone + Copy + TryFrom<f32> + TryFrom<f64>,
+    T: hdf5::H5Type + Clone + Copy + IsFloat
 {
     use hdf5_metno::types::TypeDescriptor::*;
     use hdf5_metno::types::*;
@@ -136,7 +152,7 @@ where
         Ok(inner) => inner,
         _ => bail!("Attribute  must be 1d integer array, found dtype={dtype:?}."),
     };
-    let res: Option<Vec<T>> = match inner {
+    let res: Vec<T> = match inner {
         Float(FloatSize::U4) => {
             let arr = ds.read_1d::<f32>()?;
             if arr.len() != expected_size {
@@ -146,9 +162,8 @@ where
                 );
             }
             arr.iter()
-                .map(|x| T::try_from(*x))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .ok()
+                .map(|x| T::float(*x))
+                .collect()
         }
         Float(FloatSize::U8) => {
             let arr = ds.read_1d::<f64>()?;
@@ -159,22 +174,17 @@ where
                 );
             }
             arr.iter()
-                .map(|x| T::try_from(*x))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .ok()
+                .map(|x| T::double(*x))
+                .collect()
         }
         _ => bail!("Unexpected float array type {:?}", inner),
     };
-    if let Some(vs) = res {
-        Ok(vs)
-    } else {
-        bail!("Could not convert dataset to output format");
-    }
+    Ok(res)
 }
 
 pub fn get_float_array_unsized<T>(ds: &hdf5::Dataset) -> Result<(usize, Vec<T>)>
 where
-    T: hdf5::H5Type + Clone + Copy + TryFrom<f32> + TryFrom<f64>,
+    T: hdf5::H5Type + Clone + Copy + IsFloat,
 {
     let size = ds.size();
     Ok((size, get_float_array::<T>(ds, size)?))
@@ -198,7 +208,7 @@ where
 
 pub fn get_float_dataset_unsized<T>(group: &hdf5::Group, nm: &str) -> Result<(usize, Vec<T>)>
 where
-    T: hdf5::H5Type + Clone + Copy + TryFrom<f32> + TryFrom<f64>,
+    T: hdf5::H5Type + Clone + Copy + IsFloat,
 {
     let Ok(ds) = group.dataset(nm) else {
         bail!("Attribute '{nm}' must be 1d array.");
@@ -244,7 +254,7 @@ where
 
 pub fn get_float_dataset<T>(group: &hdf5::Group, nm: &str, expected_size: usize) -> Result<Vec<T>>
 where
-    T: hdf5::H5Type + Clone + Copy + TryFrom<f32> + TryFrom<f64>,
+    T: hdf5::H5Type + Clone + Copy + IsFloat,
 {
     let Ok(ds) = group.dataset(nm) else {
         bail!("Attribute '{nm}' must be 1d array.");
