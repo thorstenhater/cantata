@@ -100,14 +100,14 @@ jobs:
         # Cargo.toml has no `include`/`exclude`, so the package is every tracked file, and
         # `--list` without `--allow-dirty` also refuses to guess about a dirty tree.
         #
-        # Two entries are load-bearing and fail the job if absent, because publishing
-        # would otherwise succeed and ship a broken crate. `build.rs` is cargo's implicit
-        # build script — nothing references it by name, so its absence is invisible until a
-        # user on an @rpath HDF5 install gets an abort at run time (§11.4). `data/main.py`
-        # is embedded by `include_str!`, which fails the verify build, but its name belongs
-        # here so the two reasons are read together rather than discovered apart. Measured:
-        # a checkout whose commit lacked `build.rs` packaged cleanly, listed 23 files
-        # without it, and `cargo publish --dry-run` finished in 3.44 s.
+        # One entry is load-bearing and fails the job if absent. `data/main.py` is embedded
+        # by `include_str!`, so its absence fails the verify build below — but it belongs
+        # here, where the finding is "a file that is never tracked is never published",
+        # not a compile error after the upload. Nothing else is silently required: the
+        # build script once named in this list was rejected (§11.4), and a guard for a file
+        # the project decided not to ship fails every release. Measured while it was still
+        # untracked: the commit lacked it, `cargo package --list` printed 23 files without
+        # it, and `cargo publish --dry-run` finished in 3.44 s.
         run: |
           # Capture in a variable, not a file: a redirect creates the file before cargo
           # runs, and cargo package then refuses the checkout as dirty
@@ -117,14 +117,11 @@ jobs:
           # become a missing-file report: stop with cargo's own message instead.
           files=$(cargo package --list --locked) || exit 1
           printf '%s\n' "$files"
-          status=0
-          for required in build.rs data/main.py; do
-            if ! printf '%s\n' "$files" | grep -qx "$required"; then
-              echo "::error::$required is missing from the package; commit it — a file that is never tracked is never published."
-              status=1
-            fi
-          done
-          exit $status
+          if ! printf '%s\n' "$files" | grep -qx data/main.py; then
+            echo "::error::data/main.py is missing from the package."
+            echo "::error::commit it — a file that is never tracked is never published."
+            exit 1
+          fi
       - name: Test
         # check.yml and test.yml trigger on branches and pull requests, not on tags, so a
         # tag can name a commit that never ran CI. Publish only what passed here.

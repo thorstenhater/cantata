@@ -206,10 +206,10 @@ fn build(
 
     let sim = Simulation::new(&raw).with_context(|| format!("Extracting simulation {from}"))?;
 
+    let tmp = cantata::tmp::TmpDir::new(to);
+
     // Create all required directories
-    let out = PathBuf::from_str(to)
-        .map_err(anyhow::Error::from)
-        .with_context(|| format!("Resolving output dir {to}"))?;
+    let out = tmp.0.clone();
     let dat = out.join("dat");
     std::fs::create_dir_all(&dat).with_context(|| format!("Creating output dir {dat:?}"))?;
 
@@ -312,11 +312,12 @@ fn build(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // The runner carries a shebang; make good on it so `./main.py` works as
-        // well as the documented `python3 main.py`. Failure here is cosmetic.
         let _ =
             std::fs::set_permissions(out.join("main.py"), std::fs::Permissions::from_mode(0o755));
     }
+
+    std::fs::rename(&tmp.0, to)
+        .with_context(|| format!("Moving output {:?} to final destination {to}", tmp.0))?;
 
     Ok(())
 }

@@ -5,8 +5,12 @@ Translate SONATA simulations into Arbor simulation bundles.
 ## Dependencies
 
 We require a recent version of Rust (1.85.1), Python (3.10 or later), and HDF5
-(development, i.e. headers and libraries). Acquiring some examples in SONATA
-will be helpful; you can do so here
+(development, i.e. headers and libraries). Please install these packages through
+the usual channels, eg ``brew`` on MacOS.
+
+Acquiring some examples in SONATA will be helpful. Note that not all of the
+examples have sensible translation to Arbor and might fail. Both the SONATA
+and BMTK repositories offer example directories:
 
 https://github.com/AllenInstitute/sonata
 
@@ -19,7 +23,6 @@ files, since the native storage format relies on unportable Neuron internals.
 The relevant HDF5 dataset names are ``afferent_section_xcoords``,
 ``afferent_section_ycoords``, and ``afferent_section_zcoords``, with the obivous
 meaning.
-
 
 ## Setup (stable)
 

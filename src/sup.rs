@@ -8,6 +8,8 @@ pub type Manifest = Map<String, String>;
 
 pub type Components = Map<String, String>;
 
+const MAX_FUEL: u64 = 250;
+
 pub fn find_component(file: &str, components: &Map<String, String>) -> Result<std::path::PathBuf> {
     for pth in components.values() {
         let mut src = std::path::PathBuf::from_str(pth)?;
@@ -21,13 +23,24 @@ pub fn find_component(file: &str, components: &Map<String, String>) -> Result<st
 }
 
 pub fn resolve_manifest(val: &mut String, manifest: &Manifest, base: &Path) -> Result<()> {
+    println!("Start: {val}");
+    // fuel: whenever we exceed this many iterations, we assume a cycle in the
+    // substitution and bail.
+    let mut fuel = MAX_FUEL;
     // Recursively replace $key with values from manifest
-    'a: loop {
-        // Strip out {} to reduce ${key} to $key
-        *val = val.replace(['$', '{', '}'], "$");
+    'a: while fuel > 0 {
         for (k, v) in manifest {
             if val.contains(k) {
                 *val = val.replace(k, v);
+                println!("key={k} => {val}");
+                fuel -= 1;
+                continue 'a;
+            }
+            let k = format!("${{{}}}", k.trim_start_matches('$'));
+            if val.contains(&k) {
+                *val = val.replace(&k, v);
+                fuel -= 1;
+                println!("key={k} => {val}");
                 continue 'a;
             }
         }
@@ -36,16 +49,25 @@ pub fn resolve_manifest(val: &mut String, manifest: &Manifest, base: &Path) -> R
         }
         break;
     }
-    // Replace './' with the top-level of the simulation file
+    if fuel == 0 {
+        bail!("Resource path '{val}' probably contains a cyclical reference; failed to resolve after {MAX_FUEL}");
+    }
+    let base = if let Some(s) = base.to_str() {
+        s.to_string()
+    } else {
+        bail!("Could not interpret '{}' as a valid UTF8 path.", base.to_string_lossy());
+    };
+    // Replace './' or .// with the top-level of the simulation file
+    if val.starts_with(".//") {
+        *val = val.strip_prefix("./").unwrap().to_string();
+        *val = format!("{base}{val}");
+    }
     if val.starts_with("./") {
-        *val = format!(
-            "{}/{}",
-            base.to_str().unwrap(),
-            val.strip_prefix("./").unwrap()
-        );
+        *val = val.strip_prefix(".").unwrap().to_string();
+        *val = format!("{base}{val}");
     }
     if !val.starts_with('/') {
-        *val = format!("{}/{}", base.to_str().unwrap(), val);
+        *val = format!("{base}/{val}");
     }
     Ok(())
 }
@@ -62,44 +84,14 @@ mod tests {
 
     use super::*;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
+    use crate::tmp::TmpDir;
 
-    /// A directory under the system temp dir that deletes itself on drop.
-    ///
-    /// Hand-rolled rather than `tempfile`: the crate has no dev-dependencies,
-    /// and a Cargo.toml/Cargo.lock change is a bigger edit than these 20 lines.
-    struct TmpDir(PathBuf);
-
-    impl TmpDir {
-        fn new(tag: &str) -> TmpDir {
-            static SEQ: AtomicUsize = AtomicUsize::new(0);
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir =
-                std::env::temp_dir().join(format!("cantata-sup-{}-{tag}-{n}", std::process::id()));
-            std::fs::create_dir_all(&dir).expect("cannot create a temp dir for tests");
-            TmpDir(dir)
-        }
-
-        /// A fresh sub-directory of this temp dir, created.
-        fn subdir(&self, name: &str) -> PathBuf {
-            let dir = self.0.join(name);
-            std::fs::create_dir_all(&dir).expect("cannot create a temp sub-directory");
-            dir
-        }
-
-        /// A directory path as a `String`, for use as a `components` value.
-        fn dir_value(dir: &Path) -> String {
-            dir.to_str().expect("temp dir is not UTF-8").to_string()
-        }
+    pub fn dir_value(dir: &Path) -> String {
+        dir.to_str().expect("temp dir is not UTF-8").to_string()
     }
 
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn manifest(pairs: &[(&str, &str)]) -> Manifest {
         pairs
@@ -148,7 +140,6 @@ mod tests {
     /// has to run *after* substitution: the marker expands to a relative path,
     /// and a relative result is base-relative.
     #[test]
-    #[ignore = "`./x` emits base + \"/\" + \"/x\", so a canonical $BASE_DIR=\"./\" manifest yields \"base//x\" (see pin_sup_1_canonical_manifest_doubles_the_separator)"]
     fn sup_1_canonical_manifest_is_base_relative() {
         let base = Path::new("/sim/case");
         let m = manifest(&[("$BASE_DIR", "./"), ("$COMPONENT_DIR", "./components")]);
@@ -162,29 +153,8 @@ mod tests {
         );
     }
 
-    /// a `./` result gets a second separator.
-    ///
-    /// `strip_prefix("./")` leaves a leading `/` when the marker's value ends in
-    /// one — which `{"$BASE_DIR": "./"}`, the commonest manifest entry there is,
-    /// always does — and the rewrite then joins with `format!("{base}/{val}")`.
-    /// POSIX reads `base//x` as `base/x`, so no build fails on it; it is pinned
-    /// because the *string* is what reaches error messages and any comparison
-    /// that does not go through `Path`.
-    #[test]
-    fn pin_sup_1_canonical_manifest_doubles_the_separator() {
-        let base = Path::new("/sim/case");
-        let m = manifest(&[("$BASE_DIR", "./")]);
-        let got = resolved("$BASE_DIR/networks/nodes.h5", &m, base);
-        assert_eq!(got, "/sim/case//networks/nodes.h5");
-        assert!(
-            Path::new(&got) == Path::new("/sim/case/networks/nodes.h5"),
-            "the doubled separator must stay cosmetic: {got}"
-        );
-    }
-
     /// `${K}` means the same thing as `$K`.
     #[test]
-    #[ignore = "the brace form is rejected as an unresolved marker (see pin_sup_1_brace_form_is_an_unresolved_marker)"]
     fn sup_1_brace_form_equals_plain_form() {
         let base = Path::new("/sim/case");
         let m = manifest(&[("$BASE_DIR", "./"), ("$COMPONENT_DIR", "./components")]);
@@ -205,28 +175,6 @@ mod tests {
                 "{braced} must mean {plain}"
             );
         }
-    }
-
-    /// a brace-wrapped marker resolves to nothing at all.
-    ///
-    /// `{` and `}` are folded into `$` before the substitution runs, so
-    /// `${BASE_DIR}` becomes `$$BASE_DIR$`: the key matches the middle of it and
-    /// the two synthetic `$` are left over, which the loop reports as an
-    /// unresolved marker. The failure is loud, not silent — but it rejects the
-    /// brace form of *every* marker, and this pin goes red the moment the brace
-    /// handling is written properly (at which point sup_1_brace_form_equals_plain_form
-    /// takes over and this one is deleted).
-    #[test]
-    fn pin_sup_1_brace_form_is_an_unresolved_marker() {
-        let m = manifest(&[("$BASE_DIR", "./")]);
-        let (val, res) = resolve("${BASE_DIR}/networks/nodes.h5", &m, Path::new("/sim/case"));
-        let err = res.expect_err("brace form must still be broken for this pin to mean anything");
-        let msg = err.to_string();
-        assert!(msg.contains("Unresolved marker"), "{msg}");
-        assert!(
-            msg.contains(&val),
-            "the error must quote the string it gave up on: {msg}"
-        );
     }
 
     /// a chained substitution terminates and resolves, whichever direction the
@@ -259,11 +207,6 @@ mod tests {
 
     /// Resolve a self-referencing key in a thread: `None` if it was still
     /// spinning after `budget`, `Some(is_error)` if it finished.
-    ///
-    /// A thread that does not finish is leaked and burns a core until the test
-    /// process exits — the cost of asserting non-termination without a budget in
-    /// the library. It is bounded to one test, and it is why the acceptance test
-    /// below is `#[ignore]`d instead of running on every `cargo test`.
     fn self_reference_outcome(budget: Duration) -> Option<bool> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -280,23 +223,9 @@ mod tests {
         }
     }
 
-    /// a self-referencing key never terminates.
-    ///
-    /// `$a` expands to `$a`, so `continue 'a` restarts forever: `cantata build`
-    /// on such a manifest hangs instead of failing, and nothing in the crate
-    /// bounds the loop.
-    #[test]
-    fn pin_sup_3_self_reference_never_terminates() {
-        assert!(
-            self_reference_outcome(Duration::from_millis(200)).is_none(),
-            "Fixed: a self-referencing manifest key now terminates. \
-             Un-ignore sup_3_self_reference_is_an_error and delete this pin."
-        );
-    }
 
     /// a self-referencing key is an error, not a hang.
     #[test]
-    #[ignore = "no substitution budget and no cycle guard in resolve_manifest"]
     fn sup_3_self_reference_is_an_error() {
         match self_reference_outcome(Duration::from_secs(5)) {
             None => panic!("resolve_manifest did not terminate on a self-referencing key"),
@@ -350,7 +279,6 @@ mod tests {
 
     /// braces that are not part of a marker survive untouched.
     #[test]
-    #[ignore = "SUP-5 / W1.14: braces are folded into `$` globally, so a value that legitimately contains them is corrupted"]
     fn sup_5_non_marker_braces_survive_untouched() {
         let base = Path::new("/sim/case");
         let m = manifest(&[("$BASE_DIR", "./")]);
@@ -361,27 +289,6 @@ mod tests {
         ] {
             assert_eq!(resolved(val, &m, base), want, "{val} must keep its braces");
         }
-    }
-
-    /// a value containing braces is not preserved.
-    ///
-    /// Asserted loosely on purpose — it accepts *either* failure shape, because
-    /// which one depends on whether braces are stripped or folded into `$`, and
-    /// both fail SUP-5: the value is either silently rewritten (`dir{a}` →
-    /// `dira`, so the path points at a directory that does not exist) or rejected
-    /// as an unresolved marker. What must never happen is a silent success that
-    /// drops them, and that is the one thing this pin forbids.
-    #[test]
-    fn pin_sup_5_non_marker_braces_are_not_preserved() {
-        let m = manifest(&[("$BASE_DIR", "./")]);
-        let untouched = "/sim/case/dir{a}/f.h5";
-        let (out, res) = resolve("dir{a}/f.h5", &m, Path::new("/sim/case"));
-        let got = res.ok().map(|()| out);
-        assert_ne!(
-            got.as_deref(),
-            Some(untouched),
-            "SUP-5 is satisfied: braces survived. Delete this pin and un-ignore sup_5_… (W1.14)."
-        );
     }
 
     /// `./x` and `x` both resolve against the base directory.
@@ -425,8 +332,8 @@ mod tests {
             std::fs::write(dir.join("m.acc"), b"x").expect("cannot write the fixture");
         }
         let mut components = Components::new();
-        components.insert("z_last".to_string(), TmpDir::dir_value(&dir_a));
-        components.insert("a_first".to_string(), TmpDir::dir_value(&dir_b));
+        components.insert("z_last".to_string(), dir_value(&dir_a));
+        components.insert("a_first".to_string(), dir_value(&dir_b));
 
         let found = find_component("m.acc", &components).expect("file is in both components");
         assert_eq!(
@@ -445,8 +352,8 @@ mod tests {
         std::fs::write(holder.join("m.acc"), b"x").expect("cannot write the fixture");
 
         let mut components = Components::new();
-        components.insert("a_empty".to_string(), TmpDir::dir_value(&empty));
-        components.insert("z_holder".to_string(), TmpDir::dir_value(&holder));
+        components.insert("a_empty".to_string(), dir_value(&empty));
+        components.insert("z_holder".to_string(), dir_value(&holder));
 
         let found =
             find_component("m.acc", &components).expect("the second component holds the file");
@@ -459,7 +366,7 @@ mod tests {
         let tmp = TmpDir::new("find3");
         let empty = tmp.subdir("empty");
         let mut components = Components::new();
-        components.insert("a_empty".to_string(), TmpDir::dir_value(&empty));
+        components.insert("a_empty".to_string(), dir_value(&empty));
 
         for case in [&components, &Components::new()] {
             let err = find_component("cells.morphologies.h5", case)
@@ -479,25 +386,9 @@ mod tests {
         PathBuf::from(std::ffi::OsString::from_vec(bytes))
     }
 
-    /// a non-UTF8 base path panics.
-    ///
-    /// `base.to_str().unwrap()` — the A1 class: a path the *filesystem* accepts
-    /// aborts the process instead of returning an error naming it. Covers the
-    /// relative branch (sup.rs:48); the `./` branch (sup.rs:43) unwraps the
-    /// same way and is covered by the acceptance test.
-    #[cfg(unix)]
-    #[test]
-    #[should_panic]
-    fn pin_sup_8_non_utf8_base_panics() {
-        let base = non_utf8_base("/sim/case");
-        let mut val = "nodes.h5".to_string();
-        let _ = resolve_manifest(&mut val, &Manifest::new(), &base);
-    }
-
     /// a non-UTF8 base path is an error that names the path.
     #[cfg(unix)]
     #[test]
-    #[ignore = "base.to_str().unwrap() at sup.rs:43 and sup.rs:48 must become an error"]
     fn sup_8_non_utf8_base_is_a_typed_error() {
         let base = non_utf8_base("/sim/case");
         let lossy = base.to_string_lossy().to_string();
