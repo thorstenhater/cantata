@@ -1,0 +1,139 @@
+# It runs one job:
+# - publish: checks the tag and the package against each other, runs the test suite, and
+#   uploads to crates.io.
+#
+# The tag must be `v` followed by a plain major.minor.patch. `v*.*.*` is only the trigger,
+# not the gate: GitHub's pattern syntax has no character classes (`+` there means "one or
+# more of the preceding character", not a digit class), so the glob also fires for
+# v1.2.3-rc1, v1.2.3+build.7 and even v1.2.3.4. The rule is therefore written twice: the
+# job-level regex skips the job early, and the anchored `grep -Eq` in "Release
+# prerequisites" is what actually decides, because GitHub documents `=~` as checking *for a
+# match* without pinning whole-string semantics — a release must not hinge on that. A
+# pre-release must never become the version `cargo install cantata` hands out.
+permissions:
+  contents: read
+on:
+  push:
+    tags:
+      - "v*.*.*"
+# Never cancel a publish that is in flight: a run killed between upload and indexing leaves
+# a version number that can never be released again. Tags that arrive together queue.
+concurrency:
+  group: release
+  cancel-in-progress: false
+name: release
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    name: ${{ github.ref_name }} / crates.io
+    if: github.ref_name =~ '^v[0-9]+\.[0-9]+\.[0-9]+$'
+    steps:
+      - name: Dependencies
+        # `cargo publish` builds the *packaged* crate as its final verification, and that
+        # build links a system libhdf5; skipping this fails the publish after the tarball
+        # has already been assembled.
+        run: sudo apt install libhdf5-serial-dev
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Release prerequisites
+        # Three claims a tag makes that nothing else checks: the tag's shape, the version
+        # the tag asserts (Cargo.toml *and* Cargo.lock, which pins the package's own
+        # version), and the license the manifest advertises.
+        #
+        # First, the tag is a claim about the *package*, while `cargo publish` uploads
+        # whatever Cargo.toml says: tagging v0.13.0 over a Cargo.toml reading 0.12.0-dev
+        # would publish a version that was never intended and could never be replaced. This
+        # also refuses every `-dev`/`-rc` version string, which is what HEAD looks like
+        # between releases — bumping Cargo.toml is part of cutting the tag.
+        #
+        # Second, Cargo.toml declares BSD-3-Clause, and crates.io shows that declaration
+        # whether or not the text is in the package. `cargo package` ships tracked files
+        # only, so a LICENSE that exists in a working tree but was never committed
+        # publishes a crate that claims a license it does not carry.
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          status=0
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::refusing to publish $TAG: a release tag must be v<major>.<minor>.<patch> with nothing after the patch number."
+            echo "::error::v1.2.3-rc1, v1.2.3+build.7 and v1.2.3.4 are excluded on purpose: cargo install cantata resolves to whatever is published here."
+            status=1
+          fi
+          # Read the version with sed, not with cargo: cargo metadata resolves the
+          # dependency graph and rewrites Cargo.lock when that resolution has drifted,
+          # which would silently repair the very staleness the next check looks for.
+          # An unindented `version = ` line only ever exists in [package].
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+          lock_version=$(awk '/^name = "cantata"$/{getline; sub(/.*= "/, ""); sub(/".*/, ""); print; exit}' Cargo.lock)
+          echo "tag $TAG, Cargo.toml version $version, Cargo.lock pins $lock_version"
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml's version $version."
+            echo "::error::the release commit must set Cargo.toml's version to ${TAG#v}: no -dev or -rc suffix."
+            status=1
+          fi
+          # The version bump is two files, and forgetting the second one is silent until
+          # this job: Cargo.lock records the package's own version, and every step below
+          # runs --locked, so a stale lock fails with cargo's own
+          # "cannot update the lock file" rather than anything a releaser would recognise.
+          if [ -z "$lock_version" ]; then
+            echo "::error::Cargo.lock carries no cantata entry, so this job's --locked steps cannot run."
+            status=1
+          elif [ "$lock_version" != "$version" ]; then
+            echo "::error::Cargo.lock still pins cantata $lock_version while Cargo.toml says $version."
+            echo "::error::run cargo update --workspace and commit Cargo.lock beside the version bump."
+            status=1
+          fi
+          if ! grep -q '^license = ' Cargo.toml; then
+            echo "::error::Cargo.toml declares no license, and crates.io refuses to publish that."
+            status=1
+          elif [ ! -f LICENSE ]; then
+            echo "::error::Cargo.toml claims a license but no LICENSE file is in the checkout."
+            echo "::error::commit the license text, or the published package will claim one it does not carry."
+            status=1
+          fi
+          exit $status
+      - name: What would be published
+        # Logged for the release record, and the only step that can see a missing file:
+        # Cargo.toml has no `include`/`exclude`, so the package is every tracked file, and
+        # `--list` without `--allow-dirty` also refuses to guess about a dirty tree.
+        #
+        # Two entries are load-bearing and fail the job if absent, because publishing
+        # would otherwise succeed and ship a broken crate. `build.rs` is cargo's implicit
+        # build script — nothing references it by name, so its absence is invisible until a
+        # user on an @rpath HDF5 install gets an abort at run time (§11.4). `data/main.py`
+        # is embedded by `include_str!`, which fails the verify build, but its name belongs
+        # here so the two reasons are read together rather than discovered apart. Measured:
+        # a checkout whose commit lacked `build.rs` packaged cleanly, listed 23 files
+        # without it, and `cargo publish --dry-run` finished in 3.44 s.
+        run: |
+          # Capture in a variable, not a file: a redirect creates the file before cargo
+          # runs, and cargo package then refuses the checkout as dirty
+          # ("1 files in the working directory contain changes that were not yet
+          # committed: package-files.txt") — measured, and it failed every release
+          # candidate until the file was moved out of the tree. Nor does a listing failure
+          # become a missing-file report: stop with cargo's own message instead.
+          files=$(cargo package --list --locked) || exit 1
+          printf '%s\n' "$files"
+          status=0
+          for required in build.rs data/main.py; do
+            if ! printf '%s\n' "$files" | grep -qx "$required"; then
+              echo "::error::$required is missing from the package; commit it — a file that is never tracked is never published."
+              status=1
+            fi
+          done
+          exit $status
+      - name: Test
+        # check.yml and test.yml trigger on branches and pull requests, not on tags, so a
+        # tag can name a commit that never ran CI. Publish only what passed here.
+        run: cargo test --locked
+      - name: Publish
+        # CARGO_REGISTRY_TOKEN is the only credential this job can see that can publish,
+        # and it is not read unless a correctly-shaped tag is pushed. `--locked` keeps the
+        # dependency versions that CI just tested. No GitHub release or binaries are
+        # attached; that is a separate decision from being on the registry.
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked --token "$CARGO_REGISTRY_TOKEN"
