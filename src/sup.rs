@@ -1,4 +1,7 @@
-use crate::{Map, err::Result};
+use crate::{
+    Map,
+    err::{Context, Result},
+};
 use anyhow::anyhow;
 use anyhow::bail;
 use hdf5_metno as hdf5;
@@ -156,7 +159,7 @@ where
     if ds.ndim() != 1 {
         bail!("Attribute  must be 1d float array ndim={}.", ds.ndim());
     }
-    if ds.size() == 0 {
+    if ds.size() != expected_size {
         bail!(
             "Attribute must have size {expected_size}, have {}.",
             ds.size()
@@ -226,7 +229,7 @@ where
     let Ok(ds) = group.dataset(nm) else {
         bail!("Attribute '{nm}' must be 1d array.");
     };
-    get_float_array_unsized::<T>(&ds)
+    get_float_array_unsized::<T>(&ds).with_context(|| format!("Reading float dataset {nm}"))
 }
 
 pub fn get_int_dataset_unsized<T>(group: &hdf5::Group, nm: &str) -> Result<(usize, Vec<T>)>
@@ -244,7 +247,7 @@ where
     let Ok(ds) = group.dataset(nm) else {
         bail!("Attribute '{nm}' must be 1d array.");
     };
-    get_int_array_unsized::<T>(&ds)
+    get_int_array_unsized::<T>(&ds).with_context(|| format!("Reading int dataset {nm}"))
 }
 
 pub fn get_int_dataset<T>(group: &hdf5::Group, nm: &str, expected_size: usize) -> Result<Vec<T>>
@@ -263,6 +266,7 @@ where
         bail!("Attribute '{nm}' must be 1d array.");
     };
     get_int_array::<T>(&ds, expected_size)
+        .with_context(|| format!("Reading int dataset {nm} (size={expected_size})"))
 }
 
 pub fn get_float_dataset<T>(group: &hdf5::Group, nm: &str, expected_size: usize) -> Result<Vec<T>>
@@ -273,6 +277,7 @@ where
         bail!("Attribute '{nm}' must be 1d array.");
     };
     get_float_array::<T>(&ds, expected_size)
+        .with_context(|| format!("Reading float dataset {nm} (size={expected_size})"))
 }
 
 const MAX_FUEL: u64 = 250;
