@@ -313,11 +313,14 @@ impl NodeList {
             let name = ds_suffix(population)?;
             let size = population.dataset("node_type_id")?.size();
             let type_ids = get_int_dataset::<u32>(population, "node_type_id", size)?;
-            let node_ids = get_int_dataset::<u32>(population, "node_id", size)
-                .with_context(|| {
+            let node_ids = if let Ok(ds) = population.dataset("node_id") {
+                get_int_array::<u32>(&ds, size).with_context(|| {
                     format!("Reading node ids of node population data {name} of size {size}")
-                })
-                .unwrap_or_else(|_| (0..size as u32).collect());
+                })?
+            } else {
+                warn!("Node ids of population {name} could not read, using defaults 0..n-1");
+                (0..size as u32).collect()
+            };
             let group_ids = get_int_dataset::<u32>(population, "node_group_id", size)
                 .with_context(|| {
                     format!("Reading group ids of node population data {name} of size {size}")
