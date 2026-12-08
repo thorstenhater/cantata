@@ -37,6 +37,8 @@ enum Cmd {
     Build {
         from: String,
         to: String,
+        #[arg(long)]
+        overwrite_output: bool,
         #[arg(short, long, default_value_t=DEFAULT_CHUNK_SIZE)]
         chunk_size: usize,
         /// Do not ingest the config's spike inputs; the bundle gets no default
@@ -74,6 +76,8 @@ enum Cmd {
         from: String,
         #[arg(short, long)]
         to: Option<String>,
+        #[arg(long)]
+        overwrite_output: bool,
         #[arg(short, long, default_value_t=DEFAULT_CHUNK_SIZE)]
         chunk_size: usize,
         /// Spike-detection threshold in mV for the build this runs; see
@@ -182,6 +186,7 @@ fn apply_input_overrides(
 fn build(
     from: &str,
     to: &str,
+    overwrite_output: bool,
     chunk_size: usize,
     no_spikes: bool,
     spike_threshold: Option<f64>,
@@ -320,6 +325,9 @@ fn build(
             std::fs::set_permissions(out.join("main.py"), std::fs::Permissions::from_mode(0o755));
     }
 
+    if overwrite_output && std::fs::exists(to)? {
+        std::fs::remove_dir_all(to)?;
+    }
     std::fs::rename(&tmp.0, to)
         .with_context(|| format!("Moving output {:?} to final destination {to}", tmp.0))?;
 
@@ -391,10 +399,18 @@ fn main() -> Result<()> {
         Cmd::Build {
             from,
             to,
+            overwrite_output,
             chunk_size,
             no_spikes,
             spike_threshold,
-        } => build(&from, &to, chunk_size, no_spikes, spike_threshold),
+        } => build(
+            &from,
+            &to,
+            overwrite_output,
+            chunk_size,
+            no_spikes,
+            spike_threshold,
+        ),
         Cmd::Spikes {
             from,
             bundle,
@@ -404,6 +420,7 @@ fn main() -> Result<()> {
         Cmd::Run {
             from,
             to,
+            overwrite_output,
             chunk_size,
             spike_threshold,
         } => {
@@ -417,7 +434,14 @@ fn main() -> Result<()> {
                     .ok_or_else(|| anyhow!("Cannot convert path to string {to:?}"))?
                     .to_string()
             };
-            build(&from, &to, chunk_size, false, spike_threshold)?;
+            build(
+                &from,
+                &to,
+                overwrite_output,
+                chunk_size,
+                false,
+                spike_threshold,
+            )?;
             let _ = std::process::Command::new("python3")
                 .current_dir(to)
                 .arg("main.py")
