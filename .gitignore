@@ -1,3 +1,8 @@
 /target
 /.direnv
 /.envrc
+
+# python gates (data/main.py tests, ruff)
+__pycache__/
+.pytest_cache/
+.ruff_cache/
