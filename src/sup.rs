@@ -1,4 +1,5 @@
 use crate::{Map, err::Result};
+use anyhow::anyhow;
 use anyhow::bail;
 use hdf5_metno as hdf5;
 use std::path::Path;
@@ -8,6 +9,15 @@ use std::str::FromStr;
 pub type Manifest = Map<String, String>;
 
 pub type Components = Map<String, String>;
+
+pub fn ds_suffix(ds: &hdf5::Location) -> Result<String> {
+    Ok(ds
+        .name()
+        .rsplit_once('/')
+        .ok_or_else(|| anyhow!("HDF5 names require a / separator, got {}", ds.name()))?
+        .1
+        .to_string())
+}
 
 pub fn get_int_array<T>(ds: &hdf5::Dataset, expected_size: usize) -> Result<Vec<T>>
 where
@@ -120,19 +130,26 @@ pub trait IsFloat {
 }
 
 impl IsFloat for f64 {
-    fn float(x: f32) -> f64 { x as f64 }
-    fn double(x: f64) -> f64 { x as f64 }
+    fn float(x: f32) -> f64 {
+        x as f64
+    }
+    fn double(x: f64) -> f64 {
+        x as f64
+    }
 }
 
-
 impl IsFloat for f32 {
-    fn float(x: f32) -> f32 { x as f32 }
-    fn double(x: f64) -> f32 { x as f32 }
+    fn float(x: f32) -> f32 {
+        x as f32
+    }
+    fn double(x: f64) -> f32 {
+        x as f32
+    }
 }
 
 pub fn get_float_array<T>(ds: &hdf5::Dataset, expected_size: usize) -> Result<Vec<T>>
 where
-    T: hdf5::H5Type + Clone + Copy + IsFloat
+    T: hdf5::H5Type + Clone + Copy + IsFloat,
 {
     use hdf5_metno::types::TypeDescriptor::*;
     use hdf5_metno::types::*;
@@ -161,9 +178,7 @@ where
                     arr.len()
                 );
             }
-            arr.iter()
-                .map(|x| T::float(*x))
-                .collect()
+            arr.iter().map(|x| T::float(*x)).collect()
         }
         Float(FloatSize::U8) => {
             let arr = ds.read_1d::<f64>()?;
@@ -173,9 +188,7 @@ where
                     arr.len()
                 );
             }
-            arr.iter()
-                .map(|x| T::double(*x))
-                .collect()
+            arr.iter().map(|x| T::double(*x)).collect()
         }
         _ => bail!("Unexpected float array type {:?}", inner),
     };

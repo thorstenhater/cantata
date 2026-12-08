@@ -707,10 +707,8 @@ impl Simulation {
         let base_dir_str = base_dir
             .to_str()
             .ok_or_else(|| anyhow!("Couldn't convert path '{base_dir:?}' to str"))?;
-        raw.manifest.insert(
-            "$configdir".to_string(),
-            base_dir_str.to_string(),
-        );
+        raw.manifest
+            .insert("$configdir".to_string(), base_dir_str.to_string());
         raw.components
             .iter_mut()
             .try_for_each(|(_, it)| resolve_manifest(it, &raw.manifest, base_dir))?;
@@ -721,7 +719,8 @@ impl Simulation {
         let mut network = match raw.network {
             NetworkOrFile::Empty => return Err(anyhow!("No network defined!")),
             NetworkOrFile::File(file) => {
-                let mut path = base_dir.join(file)
+                let mut path = base_dir
+                    .join(file)
                     .to_str()
                     .ok_or_else(|| anyhow!("Couldn't convert path '{base_dir:?}' to str"))?
                     .to_string();
@@ -732,10 +731,8 @@ impl Simulation {
                 );
                 let mut net: NetworkFile = serde_json::de::from_reader(rd)
                     .with_context(|| format!("Parsing network {path:?}"))?;
-                net.manifest.insert(
-                    "$configdir".to_string(),
-                    base_dir_str.to_string()
-                );
+                net.manifest
+                    .insert("$configdir".to_string(), base_dir_str.to_string());
                 net.components
                     .iter_mut()
                     .try_for_each(|(_, it)| resolve_manifest(it, &net.manifest, base_dir))?;
@@ -750,7 +747,8 @@ impl Simulation {
         // Resolve the NodeSets
         let node_sets = {
             if let Some(file) = raw.node_sets_file {
-                let mut path = base_dir.join(file)
+                let mut path = base_dir
+                    .join(file)
                     .to_str()
                     .ok_or_else(|| anyhow!("Couldn't convert path '{base_dir:?}' to str"))?
                     .to_string();

@@ -248,7 +248,8 @@ fn build(
             for fit in chunk.decoration.iter_mut() {
                 let src = find_component(fit, &raw.components)
                     .with_context(|| format!("Searching raw fit {fit:?}"))?;
-                let fnm = fit.rsplit_once('.')
+                let fnm = fit
+                    .rsplit_once('.')
                     .ok_or_else(|| anyhow!("Expected JSON suffix, got {}", fit))?
                     .0;
                 let tgt = acc.join(format!("{fnm}.acc"));

@@ -310,14 +310,10 @@ impl NodeList {
 
         let mut pops = Vec::new();
         for population in &populations {
-            let name = population.name()
-                .rsplit_once('/')
-                .ok_or_else(|| anyhow!("Populations require a / separator, got {}", population.name()))?
-                .1
-                .to_string();
+            let name = ds_suffix(population)?;
             let size = population.dataset("node_type_id")?.size();
             let type_ids = get_int_dataset::<u32>(population, "node_type_id", size)?;
-            let node_ids = get_int_dataset::<u32>(population, "node_ids", size)
+            let node_ids = get_int_dataset::<u32>(population, "node_id", size)
                 .with_context(|| {
                     format!("Reading node ids of node population data {name} of size {size}")
                 })
@@ -341,21 +337,13 @@ impl NodeList {
                     if let Ok(dynamics_params) = group.group("dynamics_params") {
                         for param in dynamics_params.datasets()?.iter() {
                             let values = get_float_array_unsized::<f64>(param)?.1;
-                            let name: Box<str> = param.name()
-                                .rsplit_once('/')
-                                .ok_or_else(|| anyhow!("Parameters require a / separator, got {}", param.name()))?
-                                .1
-                                .into();
+                            let name: Box<str> = ds_suffix(param)?.into();
                             dynamics.insert(name, values);
                         }
                     }
                     for param in group.datasets()?.iter() {
                         let values = get_float_array_unsized::<f64>(param)?.1;
-                        let name: Box<str> = param.name()
-                            .rsplit_once('/')
-                            .ok_or_else(|| anyhow!("Parameters require a / separator, got {}", param.name()))?
-                            .1
-                            .into();
+                        let name: Box<str> = ds_suffix(param)?.into();
                         custom.insert(name, values);
                     }
 
@@ -493,11 +481,7 @@ fn read_string_attr(attr: &hdf5::Attribute) -> Result<String> {
 
 impl EdgePopulation {
     fn new(population: &hdf5::Group) -> Result<Self> {
-        let name = population.name()
-            .rsplit_once('/')
-            .ok_or_else(|| anyhow!("Parameters require a / separator, got {}", population.name()))?
-            .1
-            .to_string();
+        let name = ds_suffix(population)?;
         span!(Level::INFO, "edge population {name}");
         let size = population.dataset("edge_type_id")?.size();
         let type_ids =
@@ -545,11 +529,7 @@ impl EdgePopulation {
                 for param in dynamics_params.datasets()?.iter() {
                     println!("   * name={} size={} ", param.name(), param.size());
                     let values = get_float_array_unsized::<f64>(param)?.1;
-                    let name: Box<str> = param.name()
-                        .rsplit_once('/')
-                        .ok_or_else(|| anyhow!("Parameters require a / separator, got {}", param.name()))?
-                        .1
-                        .into();
+                    let name: Box<str> = ds_suffix(param)?.into();
                     dynamics.insert(name, values);
                 }
             }
@@ -1885,7 +1865,9 @@ impl Simulation {
             .gid_to_node_population
             .get(gid)
             .ok_or_else(|| anyhow!("Unknown gid {gid}, must be in [0, {})", self.size))?;
-        let node_pop_id = self.node_populations.get(*node_pop_idx)
+        let node_pop_id = self
+            .node_populations
+            .get(*node_pop_idx)
             .ok_or_else(|| anyhow!("Missing node population for id {}", node_pop_idx))?;
         let node_list = &self.node_lists[node_pop_id.list_index];
         let node_population = &node_list.populations[node_pop_id.pop_index];
@@ -1932,7 +1914,9 @@ impl Simulation {
             .gid_to_node_population
             .get(gid)
             .ok_or_else(|| anyhow!("Unknown gid {gid}, must be in [0, {})", self.size))?;
-        let node_pop_id = self.node_populations.get(*node_pop_idx)
+        let node_pop_id = self
+            .node_populations
+            .get(*node_pop_idx)
             .ok_or_else(|| anyhow!("Missing node population for id {}", node_pop_idx))?;
         let node_list = &self.node_lists[node_pop_id.list_index];
         let node_population = &node_list.populations[node_pop_id.pop_index];

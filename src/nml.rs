@@ -1,6 +1,6 @@
 use crate::err::Result;
-use anyhow::anyhow;
 use crate::r#gen::ACC_VERSION;
+use anyhow::anyhow;
 use std::path::Path;
 
 /// Parameter mapping from NML2 to Allen names. _Usually_ this is not needed as
@@ -30,7 +30,8 @@ const PARAMS: &[(&str, &str, &str)] = &[
 const GLOBAL: &[(&str, &str)] = &[("Ih", "ehcn"), ("pas", "e")];
 
 pub fn mk_acc(data: &Path) -> Result<String> {
-    let data = data.to_str()
+    let data = data
+        .to_str()
         .ok_or_else(|| anyhow!("Could not turn path into string"))?
         .to_string();
     let mut lems = nml2::lems::file::LemsFile::core();
@@ -46,7 +47,8 @@ pub fn mk_acc(data: &Path) -> Result<String> {
             cells.len()
         );
     }
-    let (_, cell) = cells.first_key_value()
+    let (_, cell) = cells
+        .first_key_value()
         .ok_or_else(|| anyhow!("Must have at least one cell"))?;
     let mut decor = cell.decor.clone();
     for it in decor.iter_mut() {
