@@ -523,22 +523,40 @@ impl EdgePopulation {
         let mut groups = Vec::new();
         while let Ok(group) = population.group(&format!("{group_id}")) {
             event!(name: "EdgeGroup", Level::INFO, "group={group_id}");
-            let what = format!("edge group {group_id} of population {name}");
             let mut dynamics = Map::new();
             if let Ok(dynamics_params) = group.group("dynamics_params") {
                 for param in dynamics_params.datasets()?.iter() {
-                    println!("   * name={} size={} ", param.name(), param.size());
                     let values = get_float_array_unsized::<f64>(param)?.1;
                     let name: Box<str> = ds_suffix(param)?.into();
                     dynamics.insert(name, values);
                 }
             }
-            let x = group_floats(&group, "afferent_section_xcoords", &what, size)?;
-            let y = group_floats(&group, "afferent_section_ycoords", &what, size)?;
-            let z = group_floats(&group, "afferent_section_zcoords", &what, size)?;
-            let weight = group_floats(&group, "syn_weight", &what, size)?;
-            let delay = group_floats(&group, "delay", &what, size)?;
 
+            let x = if let Ok(ds) = group.dataset("afferent_section_xcoords") {
+                Some(get_float_array_unsized(&ds)?.1)
+            } else {
+                None
+            };
+            let y = if let Ok(ds) = group.dataset("afferent_section_ycoords") {
+                Some(get_float_array_unsized(&ds)?.1)
+            } else {
+                None
+            };
+            let z = if let Ok(ds) = group.dataset("afferent_section_zcoords") {
+                Some(get_float_array_unsized(&ds)?.1)
+            } else {
+                None
+            };
+            let delay = if let Ok(ds) = group.dataset("delay") {
+                Some(get_float_array_unsized(&ds)?.1)
+            } else {
+                None
+            };
+            let weight = if let Ok(ds) = group.dataset("syn_weight") {
+                Some(get_float_array_unsized(&ds)?.1)
+            } else {
+                None
+            };
             groups.push(EdgeGroup {
                 id: group_id,
                 x,
@@ -570,40 +588,6 @@ impl EdgePopulation {
 pub struct EdgeList {
     types: Vec<EdgeType>,
     populations: Vec<EdgePopulation>,
-}
-
-/// Read a per-edge float dataset as `f32`, or `Ok(None)` when the group does not
-/// carry it.
-///
-/// Two things this fixes about the old inline read, which panicked with
-/// `Extracting group position from id N` on any dataset it could not coerce:
-/// a float64 dataset — legal for SONATA, and what several writers emit — is now
-/// read and narrowed, and a genuinely unreadable one is an error naming the
-/// group and the dataset (A1: no panic on data).
-fn group_floats(
-    group: &hdf5::Group,
-    dataset: &str,
-    what: &str,
-    expected_size: usize,
-) -> Result<Option<Vec<f32>>> {
-    let Ok(ds) = group.dataset(dataset) else {
-        return Ok(None);
-    };
-    if ds.ndim() != 1 {
-        bail!(
-            "Attribute '{what}' must be 1d float array ndim={}.",
-            ds.ndim()
-        );
-    }
-    if ds.size() == 0 {
-        warn!(
-            "Attribute '{what}' must have size {expected_size}, have {}.",
-            ds.size()
-        );
-        return Ok(None);
-    }
-    let arr = get_float_array::<f32>(&ds, expected_size)?;
-    Ok(Some(arr))
 }
 
 /// One required per-edge value: is it present, and if not, where it should have
@@ -1764,7 +1748,12 @@ impl Simulation {
                     let group_index = *edge_population
                         .group_indices
                         .get(edge_index)
-                        .ok_or_else(edge_index_error)?;
+                        .ok_or_else(||
+                            anyhow!(
+                                "Couldn't find index {edge_index} in group indices of edge population {}",
+                                edge_population.name
+                            )
+                        )?;
 
                     // The two sources of a per-edge value: the group's dataset,
                     // and the edge type's column standing in for the whole
