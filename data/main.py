@@ -1001,15 +1001,16 @@ class recipe(A.recipe):
     def make_lif_cell(self, gid):
         cell = A.lif_cell("src-0", "syn-0")
         chunk = _get_chunk(gid, self.chunk_size)
-        data = chunk.gid_to_lif[gid]
-        # setup the cell to adhere to NEURON's defaults
-        cell.C_m = 0.6 * data["cm"] * U.pF
-        cell.tau_m = data["tau"] * U.ms
-        cell.E_L = data["U_neutral"] * U.mV
-        cell.E_R = data["U_reset"] * U.mV
-        cell.V_m = data["U_0"] * U.mV
-        cell.V_th = data["U_th"] * U.mV
-        cell.t_ref = data["t_ref"] * U.ms
+        cm, tau, e_l, e_r, u_0, u_th, t_ref = chunk.gid_to_lif[gid]
+         # setup the cell to adhere to NEURON's defaults
+        cell.C_m = 0.6 * cm * U.pF
+        cell.tau_m = tau * U.ms
+        cell.E_L = e_l * U.mV
+        cell.E_R = e_r * U.mV
+        cell.V_m = u_0 * U.mV
+        cell.V_th = u_th * U.mV
+        cell.t_ref = t_ref * U.ms
+
         return cell
 
     def make_vrt_cell(self, gid):

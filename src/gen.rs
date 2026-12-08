@@ -46,6 +46,8 @@ type ProbeData = (Option<String>, String, usize);
 type SynapseData = (f32, f32, f32, String, Map<Box<str>, f64>, u32);
 /// (location, delay, duration, current, tag)
 type IClampData = (String, f64, f64, f64, u32);
+/// (cm/pF, tau/ms, E_l/mV, E_r/mV, U_0/mV, U_th/mV, t_ref/ms)
+type LifData = (f64, f64, f64, f64, f64, f64, f64);
 
 /// Metadata about cell,
 /// mostly info discarded during generation
@@ -198,7 +200,7 @@ pub struct SimChunk {
     /// Incoming connections as (src_gid, src_tag, tgt_tag, weight, delay)
     pub incoming_connections: Map<u32, Vec<ConnectionData>>,
     /// sparse map of gids to LIF cell descrption. Valid iff kind(gid) == LIF
-    pub gid_to_lif: Map<u32, Map<String, f64>>,
+    pub gid_to_lif: Map<u32, LifData>,
     /// dense map of gids to metadata
     pub metadata: Vec<CellMetaData>,
     /// cell counts by kind
@@ -356,25 +358,23 @@ impl SimChunk {
                     match model_template.as_ref() {
                         "nrn:IntFire1" => {
                             // Taken from nrn/IntFire1.mod and adapted to Arbor.
-                            let mut params = Map::from([
-                                ("cm".to_string(), 1.0),
-                                ("U_neutral".to_string(), 0.0),
-                                ("U_reset".to_string(), 0.0),
-                                ("U_th".to_string(), 1.0), // NOTE IntFire1 do be weird.
-                                ("U_0".to_string(), 0.0),
-                                ("t_ref".to_string(), 5.0),
-                                ("tau".to_string(), 10.0),
-                            ]);
-                            for (k, v) in node.dynamics.iter() {
-                                match k.as_ref() {
-                                    "tau" => params.insert("tau".to_string(), *v),
-                                    "refrac" => params.insert("t_ref".to_string(), *v),
-                                    _ => bail!(
-                                        "Unknown parameter <{k}> for template IntFire1 at gid {gid}"
-                                    ),
-                                };
-                            }
-                            gid_to_lif.insert(gid as u32, params);
+                            let cm = 1.0;
+                            let tau = *node.dynamics.get("tau").unwrap_or(&10.0);
+                            let e_l = 0.0;
+                            let e_r = 0.0;
+                            let u_0 = 0.0;
+                            let u_th = 1.0;
+                            let t_ref = *node.dynamics.get("tau").unwrap_or(&5.0);
+
+                            for k in node.dynamics.keys() {
+                                 match k.as_ref() {
+                                    "tau" | "refrac" => {},
+                                     _ => bail!(
+                                         "Unknown parameter <{k}> for template IntFire1 at gid {gid}"
+                                     ),
+                                 };
+                             }
+                            gid_to_lif.insert(gid as u32, (cm, tau, e_l, e_r, u_0, u_th, t_ref));
                         }
                         t => bail!("Unknown model template <{t}> for gid {gid}"),
                     }
