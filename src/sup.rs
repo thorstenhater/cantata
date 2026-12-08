@@ -134,13 +134,13 @@ impl IsFloat for f64 {
         x as f64
     }
     fn double(x: f64) -> f64 {
-        x as f64
+        x
     }
 }
 
 impl IsFloat for f32 {
     fn float(x: f32) -> f32 {
-        x as f32
+        x
     }
     fn double(x: f64) -> f32 {
         x as f32
