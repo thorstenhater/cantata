@@ -2738,4 +2738,176 @@ mod tests {
             "{msg} must give the way out"
         );
     }
+
+    // ---- W1.11 --------------------------------------------------------------------
+    //
+    // A population whose `node_id` is absent gets identity ids; one that declares the
+    // name in a shape that will not open as a dataset gets them too, but only after
+    // saying so (the ruling), and one that opens and then fails to convert is fatal.
+    // Fixture shape is the smallest thing `NodeList::new` accepts: a space-delimited
+    // type table naming a `virtual` model type, which needs no `model_template`, and a
+    // single `/nodes/<pop>` group.
+
+    enum NodeIdFixture {
+        Present,
+        Absent,
+        NotADataset,
+        WrongType,
+    }
+
+    /// The two files a `NodeList::new` call needs, with `node_id` written, omitted,
+    /// mis-declared or written in the wrong dtype.
+    fn nodes_fixture(dir: &std::path::Path, pop: &str, kind: NodeIdFixture) -> crate::raw::Nodes {
+        let types = dir.join("nodes_types.csv");
+        std::fs::write(
+            &types,
+            "node_type_id pop_name model_type\n0 biocell virtual\n",
+        )
+        .expect("writing node types");
+
+        let instances = dir.join("nodes.h5");
+        let file = hdf5::File::create(&instances).expect("creating nodes file");
+        let population = file
+            .create_group("nodes")
+            .expect("nodes group")
+            .create_group(pop)
+            .expect("population group");
+        for (name, ids) in [
+            ("node_type_id", [0u32, 0, 0]),
+            ("node_group_id", [0u32, 0, 0]),
+            ("node_group_index", [0u32, 1, 2]),
+        ] {
+            population
+                .new_dataset::<u32>()
+                .shape([3])
+                .create(name)
+                .expect("id dataset")
+                .write(&ids)
+                .expect("writing ids");
+        }
+        match kind {
+            NodeIdFixture::Present => {
+                population
+                    .new_dataset::<u64>()
+                    .shape([3])
+                    .create("node_id")
+                    .expect("node_id dataset")
+                    .write(&[7u64, 8, 9])
+                    .expect("writing node_id");
+            }
+            NodeIdFixture::Absent => {}
+            // Declared, but not a dataset: the shape the ruling reads as absence.
+            NodeIdFixture::NotADataset => {
+                population
+                    .create_group("node_id")
+                    .expect("node_id as group");
+            }
+            // Opens as a dataset, then refuses to convert: a read failure, not absence.
+            NodeIdFixture::WrongType => {
+                population
+                    .new_dataset::<f64>()
+                    .shape([3])
+                    .create("node_id")
+                    .expect("float node_id")
+                    .write(&[1.0f64, 2.0, 3.0])
+                    .expect("writing float node_id");
+            }
+        };
+        crate::raw::Nodes {
+            nodes: instances.to_string_lossy().into_owned(),
+            types: types.to_string_lossy().into_owned(),
+        }
+    }
+
+    /// What `tracing` emits while `f` runs on this thread, as text.
+    fn captured_warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
+        use std::io::Write;
+        use std::sync::Mutex;
+        static CAP: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        struct Sink;
+        struct SinkWriter;
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = SinkWriter;
+            fn make_writer(&'a self) -> SinkWriter {
+                SinkWriter
+            }
+        }
+        impl Write for SinkWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                CAP.lock().expect("cap lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        CAP.lock().expect("cap lock").clear();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Sink)
+            .with_ansi(false)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let text = String::from_utf8_lossy(&CAP.lock().expect("cap lock")).into_owned();
+        (out, text)
+    }
+
+    /// A name that is not there at all still gets identity ids — that is the half of the
+    /// ruling that was always intended. It warns too, because the ruling leaves absence
+    /// and unreadability as one branch: separating them needs the existence probe that
+    /// was rejected. Acceptable because a file without `node_id` is rare in the corpus
+    /// (all 156 node populations carry it), so this is not a warning every run prints.
+    #[test]
+    fn w1_11_an_absent_node_id_falls_back_to_identity_ids_and_warns() {
+        let tmp = crate::tmp::TmpDir::new("w1_11_absent").expect("tmpdir");
+        let nodes = nodes_fixture(&tmp.0, "biocell", NodeIdFixture::Absent);
+        let (list, warns) = captured_warnings(|| NodeList::new(&nodes));
+        let ids = &list.expect("an absent node_id must not fail").populations[0].node_ids;
+        assert_eq!(ids, &vec![0u32, 1, 2], "identity ids");
+        assert!(
+            warns.contains("WARN") && warns.contains("biocell"),
+            "absence warns, since it is the same branch as unreadable: {warns}"
+        );
+    }
+
+    /// The half the ruling buys with a warning: the name is declared and will not open
+    /// as a dataset, so the build proceeds on invented ids — and has to say it did,
+    /// naming the population. Without that sentence this is a silent fabrication.
+    #[test]
+    fn w1_11_a_declared_node_id_that_will_not_open_falls_back_with_a_warning() {
+        let tmp = crate::tmp::TmpDir::new("w1_11_declared").expect("tmpdir");
+        let nodes = nodes_fixture(&tmp.0, "biocell", NodeIdFixture::NotADataset);
+        let (list, warns) = captured_warnings(|| NodeList::new(&nodes));
+        let ids = &list
+            .expect("a declared but unreadable node_id must not fail")
+            .populations[0]
+            .node_ids;
+        assert_eq!(ids, &vec![0u32, 1, 2], "identity ids after the warning");
+        assert!(
+            warns.contains("WARN") && warns.contains("biocell"),
+            "the fallback must warn, naming the population: {warns}"
+        );
+    }
+
+    /// A `node_id` that opens and then cannot be converted is not an absence: it is a
+    /// read failure, it stays fatal, and the message names the population data.
+    #[test]
+    fn w1_11_a_node_id_that_cannot_be_converted_is_fatal_and_names_the_population() {
+        let tmp = crate::tmp::TmpDir::new("w1_11_dtype").expect("tmpdir");
+        let nodes = nodes_fixture(&tmp.0, "biocell", NodeIdFixture::WrongType);
+        let err = NodeList::new(&nodes).expect_err("a wrong dtype must not fall back");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("biocell"), "must name the population: {msg}");
+        assert!(msg.contains("node id"), "must name what failed: {msg}");
+    }
+
+    /// The control for both fallbacks: a present `node_id` is used as written, so the
+    /// two above cannot be passing because ids are always invented.
+    #[test]
+    fn w1_11_a_present_node_id_is_used_rather_than_identity() {
+        let tmp = crate::tmp::TmpDir::new("w1_11_present").expect("tmpdir");
+        let nodes = nodes_fixture(&tmp.0, "biocell", NodeIdFixture::Present);
+        let list = NodeList::new(&nodes).expect("present node_id");
+        assert_eq!(list.populations[0].node_ids, vec![7u32, 8, 9]);
+    }
+    // ---- end W1.11 ----------------------------------------------------------------
 }
